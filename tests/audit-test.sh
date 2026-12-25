@@ -108,6 +108,12 @@ rc=$(mk "CLIENT_HTTPS_MODE=yes");    assert_exit "CLIENT_HTTPS_MODE 非法值拒
 rc=$(mk "USE_CERTBOT=maybe");        assert_exit "USE_CERTBOT 非法值拒绝" 1 "$rc"
 rc=$(mk "HTTP_TO_HTTPS_REDIRECT=maybe"); assert_exit "HTTP_TO_HTTPS_REDIRECT 非法值拒绝" 1 "$rc"
 rc=$(mk "UPSTREAM_IP=10.0.0.999");   assert_exit "UPSTREAM_IP 非法 IPv4 拒绝" 1 "$rc"
+# F3 补充（第三轮倒带实测）：nginx 把 01.02.03.04 之类当**主机名**收下（-t 通过、运行时才挂），
+# 前导零/空段/双点都必须拒；同时合法 IP 不误伤。
+rc=$(mk "UPSTREAM_IP=01.02.03.04");   assert_exit "前导零 IP 拒绝（nginx 按主机名通过 -t）" 1 "$rc"
+rc=$(mk "UPSTREAM_IP=10.0.0.");       assert_exit "空末段 IP 拒绝" 1 "$rc"
+rc=$(mk "UPSTREAM_IP=10..0.1");       assert_exit "双点 IP 拒绝" 1 "$rc"
+rc=$(mk "UPSTREAM_IP=185.199.111.153"); assert_exit "合法 IPv4 不误伤" 0 "$rc"
 
 echo "=== A3 新守卫：畸形推导 / 注入面 / 单值域 ==="
 rc=$(mk "SERVER_NAME=203.0.113.10 ghp.example.org"); assert_exit "多主机名+off 推导畸形 REWRITE_TARGET 拒绝" 1 "$rc"
@@ -147,6 +153,11 @@ TLS_CERT_PATH=$WORK/c.pem
 TLS_KEY_PATH=$WORK/k.pem
 HTTP_TO_HTTPS_REDIRECT=on" > "$WORK/rd.env"; rshow "$WORK/rd.env"; }
 rc=$(mkhttps x "203.0.113.10 ghp.example.org"); assert_exit "SERVER_NAME 精确含 DOMAIN → 仍拒绝" 1 "$rc"
+# F4（第三轮，真 nginx 1.30.9 实测）：server_name 大小写不敏感、先到先得。
+# proxy=GHP.Example.ORG + redirect=ghp.example.org 实测 Host=ghp.example.org → 200（吞跳转），
+# 所以精确同名比较必须大小写无关，否则真实冲突漏检。
+rc=$(mkhttps x '203.0.113.10 GHP.Example.org'); assert_exit "大小写变体同名 → 拒绝（真 nginx 实测被吞）" 1 "$rc"
+assert_msg "大小写变体也点名 DOMAIN 冲突" "$WORK/err.txt" "DOMAIN"
 rc=$(mkhttps x "_");        assert_exit "SERVER_NAME=_ → 放行（实测 301 正常：精确优先于 catch-all）" 0 "$rc"
 # 守卫修正不伤默认 server 结构：刚才 _ 形状的成功产物里，代理 server 必须是第一个
 first_sn=$(grep -m1 'server_name' "$WORK/out.conf" | awk '{print $2}' | tr -d ';')
@@ -274,6 +285,24 @@ for k in CLIENT_HTTPS_MODE DOMAIN USE_CERTBOT TLS_CERT_PATH TLS_KEY_PATH CERTBOT
   grep -q "^      $k)" "$ROOT/setup-certbot.sh" || missing2="$missing2 $k"
 done
 [ -z "$missing2" ] && ok "setup-certbot 读取键接线完整" || bad "certbot 键漏接线" "$missing2"
+# F7：mock 测试夹具的 sub_filter_types 与 render 产物列表必须同源（漂移=测的不是发的）
+mime_list() { # 从"sub_filter_types a b c;;"形式（可能跨行）抽出排序后的类型集
+  grep -m1 -oE 'sub_filter_types[[:space:]]+[^;]+;' "$1" \
+    | sed -E 's/^sub_filter_types[[:space:]]+//; s/;[[:space:]]*$//' | tr -s ' \t' '\n' | grep -vE '^$' | sort | tr '\n' ' '
+}
+mock_list=$(mime_list "$ROOT/tests/mock-upstream-test.sh")
+gen_list=$(ENV_FILE="$WORK/good.env" bash "$RENDER" --show 2>/dev/null | mime_list /dev/stdin)
+if [ -n "$mock_list" ] && [ "$mock_list" = "$gen_list" ]; then
+  ok "mock 夹具 MIME 列表 == render 产物列表（同源断言）"
+else
+  bad "sub_filter_types 夹具/产物漂移" "mock=[$mock_list] gen=[$gen_list]"
+fi
+# F8：T4 的固定名 grep 模式必须真的能匹配旧固定名写法（惰性模式=永远绿的假门禁）
+if printf 'tmp="$CONF_PATH.tmp"\n' | grep -qE '/tmp/ghp-validate-body|/tmp/ghp-nginx-t|/tmp/render-nginx-t|\$CONF_PATH\.tmp"'; then
+  ok '固定名检测模式对旧写法 $CONF_PATH.tmp 有效（非惰性）'
+else
+  bad '固定名检测模式惰性' '旧固定名匹配不到'
+fi
 
 echo ""
 echo "===== AUDIT RESULT: PASS=$PASS FAIL=$FAIL ====="

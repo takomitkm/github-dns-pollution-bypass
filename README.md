@@ -85,7 +85,8 @@ GitHub Pages (<UPSTREAM_HOST>)
 - `HTTP_TO_HTTPS_REDIRECT=on` 需 `CLIENT_HTTPS_MODE=on` + `DOMAIN`（否则变量校验直接拒绝）。
   且此时 `SERVER_NAME` 不能**精确包含** `DOMAIN`——真 nginx（1.30.9，2026-12-26 实测）对
   server_name 是精确匹配优先于通配与 `_`，所以 `DOMAIN` 同时出现在两个 server 的
-  `server_name` 里才会被排第一的代理 server 吞掉 301（nginx 报 `conflicting server name ... ignored`）；
+  `server_name` 里才会被排第一的代理 server 吞掉 301（nginx 报 `conflicting server name ... ignored`，
+  精确匹配**不区分大小写**，比较同样大小写无关）；
   `SERVER_NAME=_` 或 `*.example.org` 这类形状**合法**（Host=DOMAIN 仍命中跳转 server，其余 Host 走代理）。
 - `USE_CERTBOT=on` 需 `DOMAIN`；`CLIENT_HTTPS_MODE` 允许 `off`（**首次签发 bootstrap**：
   只生成带 acme-challenge location 的 80 配置，不开 443，见「Certbot + Let's Encrypt」）。
@@ -492,6 +493,20 @@ curl -sSI https://your.domain.com/about | grep -i location
 验证：audit 65/65（Git Bash + WSL）；regression 73/73（两套 T6 断言按实测修正旧假阳性期望）；
 `nginx-t-test` 扩到 7 形状 + 无 conflicting 告警核对（podman nginx:1.30.9，21/21）；
 revert-check：audit 套件对修复前 HEAD 跑出 19 条**断言红**；突变抽验 2 处干净（守卫禁用→目标断言红、其余绿）。
+
+### 第三轮（倒带元测试 + 复核，2026-12-26，`tests/audit-test.sh` 扩至 73 条）
+
+用补完后的 skill 对第一轮树做独立倒带审计，实测复核后新增 2 个真修复、否决 2 个报告项：
+
+| 项 | 判定 | 处置 |
+|---|---|---|
+| 精确同名冲突比较**漏大小写变体** | 真缺陷（真 nginx 实测：server_name 不区分大小写、先到先得，`GHP.Example.org` 照样吞掉 `ghp.example.org` 的 301） | 同名比较改大小写无关；红测先行（对 140c5fb 跑红）再转绿 |
+| `UPSTREAM_IP=01.02.03.04` 等前导零/空段/双点被放行 | 真缺陷（nginx 把这类串**当主机名**通过 `-t`，运行时才挂） | IPv4 正则收紧：段无空、无前导零，octet≤255；接受/拒绝两侧成对断言 |
+| mock 夹具与 render 产物的 `sub_filter_types` 无同源断言 | 测试缺口 | audit 加列表 diff 守卫（当前同源，防未来漂移） |
+| "regression T4 固定名 grep 惰性" | **报告项否决**（实测：旧固定名可匹配、新 mktemp 写法静默，且 round-1 revert-check 曾真抓到旧代码——非惰性） | 不改正则；audit 加"检测器有效性"元守卫，把该结论钉成回归 |
+| "F8 外另一处 `$CONF_PATH\.tmp[^.]` 惰性" | 同上，误报 | 同上 |
+
+证据链：F4/F3 新用例对 `140c5fb`（修复前）**先红**（大小写 got=0、前导零 got=0），修复后 audit **73/73**、regression **73/73**（Git Bash + WSL）、nginx-t **21/21**（podman VM）；`static/off` 基线输出仍与最初版本逐字节一致。
 
 ---
 

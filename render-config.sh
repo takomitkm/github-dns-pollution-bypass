@@ -109,13 +109,15 @@ fi
 
 if [ "$UPSTREAM_IP_MODE" = static ]; then
   [ -n "$UPSTREAM_IP" ] || fail "UPSTREAM_IP_MODE=static 时 UPSTREAM_IP 不能为空"
-  # 逐段 IPv4：只查 [0-9.]+ 会放 10.0.0.999 这类假 IP 进 proxy_pass（nginx -t 通过、运行时才挂）
-  if [[ "$UPSTREAM_IP" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+  # 逐段 IPv4：只查 [0-9.]+ 会放 10.0.0.999 这类假 IP 进 proxy_pass；
+  # 且 nginx 会把 01.02.03.04 / 带空段等串**当主机名**通过 -t（实测），运行时才挂——
+  # 所以段必须无空段、无前导零，再逐段 ≤255。
+  if [[ "$UPSTREAM_IP" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
     for _o in "${BASH_REMATCH[@]:1}"; do
       [ "$_o" -le 255 ] || { fail "UPSTREAM_IP 必须为合法 IPv4（octet>255，got '$UPSTREAM_IP'）"; break; }
     done
   else
-    fail "UPSTREAM_IP 必须为 IPv4（got '$UPSTREAM_IP'）"
+    fail "UPSTREAM_IP 必须为合法 IPv4（无空段/前导零，got '$UPSTREAM_IP'）"
   fi
 fi
 
@@ -139,18 +141,20 @@ fi
 if [ "$HTTP_TO_HTTPS_REDIRECT" = on ]; then
   [ "$CLIENT_HTTPS_MODE" = on ] || fail "HTTP_TO_HTTPS_REDIRECT=on 需要 CLIENT_HTTPS_MODE=on"
   [ -n "$DOMAIN" ] || fail "HTTP_TO_HTTPS_REDIRECT=on 需要 DOMAIN"
-  # 冲突检查：SERVER_NAME 里出现 DOMAIN 的**精确同名**项才拒绝。
+  # 冲突检查：SERVER_NAME 里出现 DOMAIN 的**精确同名**项才拒绝（大小写无关——真 nginx
+  # 1.30.9 实测 server_name 匹配不区分大小写、先到先得，GHP.Example.org vs ghp.example.org 照样吞）。
   # 实测（nginx 1.30.9，2026-12-26）：server_name 精确匹配优先于通配与 "_" catch-all，
   # 所以代理 server 用 *.example.org 或 _ 时，Host=DOMAIN 仍会命中排后面的跳转 server
   # （301 正常、其余 Host 走代理），这些形状合法。
   # 只有精确重复（DOMAIN 同时出现在两个 server 的 server_name）才会让第一个 server
   # 吞掉请求（nginx 报 "conflicting server name ... ignored"，301 永不生效）。
   if [ -n "$DOMAIN" ]; then
+    domain_lc="${DOMAIN,,}"
     sn_arr=()
     IFS=' ' read -r -a sn_arr <<< "$SERVER_NAME"
     for sn in "${sn_arr[@]}"; do
-      if [ "$sn" = "$DOMAIN" ]; then
-        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 不能包含 DOMAIN（'$DOMAIN'）：精确同名会被排第一的代理 server 吞掉（nginx conflicting server name ignored），301 跳转永不生效。从 SERVER_NAME 移除该域名即可（通配/_ 形式不受影响）。"
+      if [ "${sn,,}" = "$domain_lc" ]; then
+        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 不能包含 DOMAIN（'$DOMAIN'，大小写无关比较）：精确同名会被排第一的代理 server 吞掉（nginx conflicting server name ignored），301 跳转永不生效。从 SERVER_NAME 移除该域名即可（通配/_ 形式不受影响）。"
       fi
     done
   fi
