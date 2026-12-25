@@ -52,7 +52,7 @@ GitHub Pages (<UPSTREAM_HOST>)
 | 变量 | 默认值 | 说明 | 本次实例值 |
 |---|---|---|---|
 | `LISTEN_PORT` | `80` | 用户访问入口端口。80 = 无需端口号 | `80` |
-| `SERVER_NAME` | `139.9.101.203` | 用户访问你的服务器所用的 Host（IP 或域名，空格分隔多个） | `139.9.101.203` |
+| `SERVER_NAME` | `139.9.101.203` | 用户访问你的服务器所用的 Host（IP 或域名，空格分隔多个）。**多主机名 + `CLIENT_HTTPS_MODE=off` 时需显式设 `REWRITE_TARGET`**（自动推导会把多个名字拼进一个 URL，校验已拦截） | `139.9.101.203` |
 | `UPSTREAM_HOST` | `takomitkm.github.io` | 你的 GitHub Pages 域名（Host 头 + TLS SNI + sub_filter 源） | `takomitkm.github.io` |
 | `CA_BUNDLE` | `/etc/ssl/certs/ca-certificates.crt` | 系统 CA 证书包（RHEL 系为 `/etc/pki/tls/certs/ca-bundle.crt`） | 同默认 |
 | `REWRITE_TARGET` | 自动推导 | 正文 URL 改写目标。留空：`CLIENT_HTTPS_MODE=on` 且 `DOMAIN` 填了 → `https://DOMAIN`，否则 `http://SERVER_NAME` | `http://139.9.101.203` |
@@ -83,8 +83,10 @@ GitHub Pages (<UPSTREAM_HOST>)
   `github-pages-update-ips.sh` 的验证目标站点**与 `UPSTREAM_HOST` 联动**（优先级：显式 `SITE=` 环境变量 > `.env` 的 `UPSTREAM_HOST` > 默认 `takomitkm.github.io`）。换站点后不需要两处分别改。
 - `CLIENT_HTTPS_MODE=on` 时必须提供 `DOMAIN`，且二选一：自备 `TLS_CERT_PATH`/`TLS_KEY_PATH`，或 `USE_CERTBOT=on`（此时校验 `CERTBOT_LIVE_DIR/DOMAIN/fullchain.pem` 存在——首次签发还没证书时用下面的 bootstrap 组合）。
 - `HTTP_TO_HTTPS_REDIRECT=on` 需 `CLIENT_HTTPS_MODE=on` + `DOMAIN`（否则变量校验直接拒绝）。
-  且此时 `SERVER_NAME` 不能包含 `DOMAIN`、不能是 `_` 或恰好覆盖 `DOMAIN` 的通配名——
-  否则域名请求先命中排第一的代理 server，301 跳转静默失效（变量校验直接拒绝并说明原因）。
+  且此时 `SERVER_NAME` 不能**精确包含** `DOMAIN`——真 nginx（1.30.9，2026-12-26 实测）对
+  server_name 是精确匹配优先于通配与 `_`，所以 `DOMAIN` 同时出现在两个 server 的
+  `server_name` 里才会被排第一的代理 server 吞掉 301（nginx 报 `conflicting server name ... ignored`）；
+  `SERVER_NAME=_` 或 `*.example.org` 这类形状**合法**（Host=DOMAIN 仍命中跳转 server，其余 Host 走代理）。
 - `USE_CERTBOT=on` 需 `DOMAIN`；`CLIENT_HTTPS_MODE` 允许 `off`（**首次签发 bootstrap**：
   只生成带 acme-challenge location 的 80 配置，不开 443，见「Certbot + Let's Encrypt」）。
 - `REWRITE_TARGET` 留空时自动联动（HTTPS 开启 → `https://DOMAIN`；否则 `http://SERVER_NAME`）。
@@ -474,6 +476,23 @@ curl -sSI https://your.domain.com/about | grep -i location
 > 相关脚本逻辑（守卫、变量校验、acme location 生成、bootstrap 组合、deploy-hook 参数）已用桩测 +
 > 容器实服务验证。浏览器图形自动化验证未做（Agent 环境无图形浏览器）。
 
+### 全仓审计（第二轮，2026-12-26，`tests/audit-test.sh`）
+
+按 writing-tests 防御性审计对整个仓库再过一遍，新发现并修复 5 项，**撤销 1 项上轮误修**：
+
+| 项 | 性质 | 处置 |
+|---|---|---|
+| `--write` 全新安装 + `nginx -t`/reload 失败 → 坏配置留在 conf.d | 真缺陷（实测残留 49 行） | 无备份时删除失败产物而非留下；有备份恢复不变 |
+| `UPSTREAM_IP=10.0.0.999` 被 `^[0-9.]+$` 放行 | 真缺陷（nginx -t 通过、运行时才挂） | 逐段 octet ≤255 校验 |
+| `SERVER_NAME=_`/通配被上轮冲突校验误拒 | **上轮修复的假阳性**（真 nginx 1.30.9 实测：精确匹配优先于通配/`_`，301 正常） | 收窄为只拦精确同名；`_`/通配放行并有 200/301 分流实测 + 容器告警核对 |
+| `SERVER_NAME` 多主机名 + `off` 推导出含空白的 `REWRITE_TARGET`；`UPSTREAM_HOST`/`DOMAIN` 含空白；值含单引号进引号指令 | 静默畸形/注入面 | 生成前校验拒绝（合法多主机名 + 显式 `REWRITE_TARGET` 不受影响） |
+| `text/html` 显式副本残留在 `.template` 与 deploy v1（render 产物早已去掉） | 副本漂移（README 自点名的 duplicate MIME 告警，实测坐实为 `[warn]`） | 三处产物统一去掉；audit 套件的静态扫描当回归门禁 |
+| 本轮自引入：bak 清理写成 `[ -n "$bak" ] && rm` 作分支末语句 → 全新安装成功也 rc=1 | 改完当场被旧回归用例抓红 | 改显式 `if`；audit 补"成功路径退出码"用例钉住 |
+
+验证：audit 65/65（Git Bash + WSL）；regression 73/73（两套 T6 断言按实测修正旧假阳性期望）；
+`nginx-t-test` 扩到 7 形状 + 无 conflicting 告警核对（podman nginx:1.30.9，21/21）；
+revert-check：audit 套件对修复前 HEAD 跑出 19 条**断言红**；突变抽验 2 处干净（守卫禁用→目标断言红、其余绿）。
+
 ---
 
 ## 文件
@@ -490,6 +509,7 @@ curl -sSI https://your.domain.com/about | grep -i location
 | [`test-github-pages-proxy.sh`](test-github-pages-proxy.sh) | 从本机验证脚本 |
 | [`tests/mock-upstream-test.sh`](tests/mock-upstream-test.sh) | 用本地 mock 上游验证 sub_filter 各 MIME + 3xx `proxy_redirect`（服务器上跑） |
 | [`tests/regression-test.sh`](tests/regression-test.sh) | 2026-12-26 修复的离线回归测试（桩 curl/certbot/nginx/systemctl；Git Bash 与 Linux bash 均可跑） |
+| [`tests/audit-test.sh`](tests/audit-test.sh) | 全仓审计第二轮的缺口测试（.env 解析边角、校验矩阵、守卫、--write 失败路径、静态产物一致性；离线） |
 | [`tests/nginx-t-test.sh`](tests/nginx-t-test.sh) | 用 podman/docker 真 nginx 容器 `nginx -t` 校验五种生成形状（需容器运行时） |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | 初始部署记录（含回滚命令） |
 

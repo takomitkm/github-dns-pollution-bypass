@@ -93,13 +93,30 @@ case "$USE_CERTBOT" in off|on) ;; *) fail "USE_CERTBOT 必须 off|on（got '$USE
 
 [ -n "$LISTEN_PORT" ] || fail "LISTEN_PORT 不能为空"
 [[ "$LISTEN_PORT" =~ ^[0-9]+$ ]] || fail "LISTEN_PORT 必须为数字（got '$LISTEN_PORT'）"
+if [[ "$LISTEN_PORT" =~ ^[0-9]+$ ]]; then
+  [ "$LISTEN_PORT" -ge 1 ] && [ "$LISTEN_PORT" -le 65535 ] || fail "LISTEN_PORT 必须在 1-65535（got '$LISTEN_PORT'）"
+fi
 [ -n "$SERVER_NAME" ] || fail "SERVER_NAME 不能为空"
 [ -n "$UPSTREAM_HOST" ] || fail "UPSTREAM_HOST 不能为空"
 [ -n "$CA_BUNDLE" ] || fail "CA_BUNDLE 不能为空"
+# 关键值必须无空白（2026-12-26 审计）：UPSTREAM_HOST 进 Host/SNI/sub_filter 单值位，
+# 含空格会静默生成畸形配置；SERVER_NAME 允许空格分隔多主机名（nginx 合法语法），
+# 但推导 REWRITE_TARGET 时多 token 会拼出 "http://ip domain"——由下面的推导结果校验拦截。
+case "$UPSTREAM_HOST" in *[[:space:]]*) fail "UPSTREAM_HOST 不能含空白（got '$UPSTREAM_HOST'）";; esac
+if [ -n "$DOMAIN" ]; then
+  case "$DOMAIN" in *[[:space:]]*) fail "DOMAIN 必须是单个主机名（含空格；证书推导/Certbot -d/改写目标都按单值用）";; esac
+fi
 
 if [ "$UPSTREAM_IP_MODE" = static ]; then
   [ -n "$UPSTREAM_IP" ] || fail "UPSTREAM_IP_MODE=static 时 UPSTREAM_IP 不能为空"
-  [[ "$UPSTREAM_IP" =~ ^[0-9.]+$ ]] || fail "UPSTREAM_IP 必须为 IPv4（got '$UPSTREAM_IP'）"
+  # 逐段 IPv4：只查 [0-9.]+ 会放 10.0.0.999 这类假 IP 进 proxy_pass（nginx -t 通过、运行时才挂）
+  if [[ "$UPSTREAM_IP" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    for _o in "${BASH_REMATCH[@]:1}"; do
+      [ "$_o" -le 255 ] || { fail "UPSTREAM_IP 必须为合法 IPv4（octet>255，got '$UPSTREAM_IP'）"; break; }
+    done
+  else
+    fail "UPSTREAM_IP 必须为 IPv4（got '$UPSTREAM_IP'）"
+  fi
 fi
 
 if [ "$CLIENT_HTTPS_MODE" = on ]; then
@@ -122,21 +139,18 @@ fi
 if [ "$HTTP_TO_HTTPS_REDIRECT" = on ]; then
   [ "$CLIENT_HTTPS_MODE" = on ] || fail "HTTP_TO_HTTPS_REDIRECT=on 需要 CLIENT_HTTPS_MODE=on"
   [ -n "$DOMAIN" ] || fail "HTTP_TO_HTTPS_REDIRECT=on 需要 DOMAIN"
-  # 冲突检查：HTTP_TO_HTTPS_REDIRECT=on 时 80 端口有两个 server——
-  # 代理 server（server_name $SERVER_NAME，排第一即默认 server）与跳转 server
-  # （server_name $DOMAIN）。若 SERVER_NAME 里出现 DOMAIN 本身、或用了 `_`/通配符
-  # 这类会吞掉 DOMAIN 的匹配，域名请求会先命中代理 server 而永不跳转（静默失效）。
+  # 冲突检查：SERVER_NAME 里出现 DOMAIN 的**精确同名**项才拒绝。
+  # 实测（nginx 1.30.9，2026-12-26）：server_name 精确匹配优先于通配与 "_" catch-all，
+  # 所以代理 server 用 *.example.org 或 _ 时，Host=DOMAIN 仍会命中排后面的跳转 server
+  # （301 正常、其余 Host 走代理），这些形状合法。
+  # 只有精确重复（DOMAIN 同时出现在两个 server 的 server_name）才会让第一个 server
+  # 吞掉请求（nginx 报 "conflicting server name ... ignored"，301 永不生效）。
   if [ -n "$DOMAIN" ]; then
     sn_arr=()
     IFS=' ' read -r -a sn_arr <<< "$SERVER_NAME"
     for sn in "${sn_arr[@]}"; do
       if [ "$sn" = "$DOMAIN" ]; then
-        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 不能包含 DOMAIN（'$DOMAIN'）：代理 server 排第一会吞掉域名请求，301 跳转永不生效。从 SERVER_NAME 移除该域名，或改用其子域名/不同名。"
-      elif [ "$sn" = "_" ] || [ "$sn" = "*" ]; then
-        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 不能用 '$sn'（catch-all）：所有 Host 都命中代理 server，DOMAIN 的 301 跳转永不生效。"
-      elif [[ "$sn" == *\** ]] && [[ "$DOMAIN" == ${sn//./\\.} ]]; then
-        # 通配符名（如 *.example.org）恰好匹配 DOMAIN 时同样吞掉跳转
-        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 的通配项 '$sn' 会匹配 DOMAIN '$DOMAIN'：域名请求命中代理 server，301 跳转失效。把 DOMAIN 从通配范围里排除或关掉跳转。"
+        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 不能包含 DOMAIN（'$DOMAIN'）：精确同名会被排第一的代理 server 吞掉（nginx conflicting server name ignored），301 跳转永不生效。从 SERVER_NAME 移除该域名即可（通配/_ 形式不受影响）。"
       fi
     done
   fi
@@ -164,6 +178,29 @@ if [ -z "$REWRITE_TARGET_HOST" ]; then
   REWRITE_TARGET_HOST="${REWRITE_TARGET_HOST#https://}"
   REWRITE_TARGET_HOST="${REWRITE_TARGET_HOST%%/*}"
 fi
+
+# ── 生成物注入/畸形守卫（2026-12-26 审计）──
+# 这些值会原样进 nginx 的引号字符串/指令参数：
+#   - 单引号会终结 sub_filter '…' 串（配置注入面）；
+#   - 空白会拼出畸形 URL 或破坏指令解析（如 SERVER_NAME 多主机名 + off 模式
+#     推导出 REWRITE_TARGET="http://ip domain"，sub_filter 悄悄改写出带空格的坏 URL）。
+# SERVER_NAME 允许多主机名（空格分隔是 nginx 合法语法），由 REWRITE_TARGET 守卫兜底。
+for _kv in UPSTREAM_HOST DOMAIN REWRITE_TARGET REWRITE_TARGET_HOST CA_BUNDLE TLS_CERT_PATH TLS_KEY_PATH; do
+  case "${!_kv}" in
+    *"'"*)  fail "$_kv 不能含单引号（会破坏生成的 nginx 配置）：'${!_kv}'";;
+  esac
+done
+case "$REWRITE_TARGET" in
+  *[[:space:]]*) fail "REWRITE_TARGET 不能含空白（当前推导值 '$REWRITE_TARGET'）。多主机名 SERVER_NAME 时请显式设置 REWRITE_TARGET，或开 CLIENT_HTTPS_MODE=on+DOMAIN";;
+esac
+case "$REWRITE_TARGET_HOST" in
+  *[[:space:]]*) fail "REWRITE_TARGET_HOST 不能含空白（当前推导值 '$REWRITE_TARGET_HOST'）";;
+esac
+for _kv in CA_BUNDLE TLS_CERT_PATH TLS_KEY_PATH; do
+  case "${!_kv}" in
+    *[[:space:]]*) fail "$_kv 含空白（生成配置未对其加引号，nginx 指令会被拆开）：请改用无空白路径";;
+  esac
+done
 
 [ "$err" -eq 0 ] || { echo "=== 变量校验失败，中止 ===" >&2; exit 1; }
 
@@ -440,16 +477,21 @@ case "${1:-}" in
     else
       echo "=== nginx -t 失败，恢复旧配置 ===" >&2
       cat "$nginxlog"
-      [ -n "$bak" ] && cp "$bak" "$CONF_PATH"
+      if [ -n "$bak" ]; then cp "$bak" "$CONF_PATH"; else rm -f "$CONF_PATH"; fi
       rm -rf "$WORK"
       exit 1
     fi
     rm -rf "$WORK"
     if systemctl reload nginx >/dev/null 2>&1; then
       echo "已写入并 reload: $CONF_PATH"
+      # 全程成功后清理时间戳备份（与 update-ips --apply 一致；失败路径保留 .bak 作回滚现场）。
+      # cron 场景每天 --apply，不清会无界堆积 .bak-* 垃圾。
+      # 注意：必须用 if——`[ -n "$bak" ] && rm -f` 在空 bak 时整体求值为假，
+      # 作为分支末语句会让成功的 --write 以退出码 1 收场（2026-12-26 审计实测抓到）。
+      if [ -n "$bak" ]; then rm -f "$bak"; fi
     else
       echo "reload 失败，尝试回滚备份" >&2
-      [ -n "$bak" ] && cp "$bak" "$CONF_PATH"
+      if [ -n "$bak" ]; then cp "$bak" "$CONF_PATH"; else rm -f "$CONF_PATH"; fi
       systemctl reload nginx >/dev/null 2>&1
       exit 1
     fi

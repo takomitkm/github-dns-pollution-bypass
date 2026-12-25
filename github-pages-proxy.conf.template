@@ -51,7 +51,6 @@ server {
         #   顺序敏感：先全 URL（https://、http://），最后协议相对（//）
         sub_filter_once off;
         sub_filter_types
-            text/html
             text/css
             text/javascript
             application/javascript

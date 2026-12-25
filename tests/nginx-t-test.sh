@@ -135,6 +135,29 @@ UPSTREAM_IP_MODE=auto
 CLIENT_HTTPS_MODE=off
 CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 EOF
+# 审计修正后的新放行形状（真 nginx 精确匹配优先于通配/_，2026-12-26 实测）
+cat > "$WORK/e-underscore.env" <<EOF
+SERVER_NAME=_
+UPSTREAM_HOST=takomitkm.github.io
+UPSTREAM_IP_MODE=static
+UPSTREAM_IP=185.199.111.153
+CLIENT_HTTPS_MODE=on
+DOMAIN=ghp-test.example.org
+TLS_CERT_PATH=$WORK/fullchain.pem
+TLS_KEY_PATH=$WORK/privkey.pem
+HTTP_TO_HTTPS_REDIRECT=on
+EOF
+cat > "$WORK/e-wild.env" <<EOF
+SERVER_NAME=*.other.org
+UPSTREAM_HOST=takomitkm.github.io
+UPSTREAM_IP_MODE=static
+UPSTREAM_IP=185.199.111.153
+CLIENT_HTTPS_MODE=on
+DOMAIN=ghp-test.example.org
+TLS_CERT_PATH=$WORK/fullchain.pem
+TLS_KEY_PATH=$WORK/privkey.pem
+HTTP_TO_HTTPS_REDIRECT=on
+EOF
 
 echo "=== 真 nginx -t：五种生成形状 ==="
 gen static "$WORK/e-static.env"
@@ -142,6 +165,18 @@ gen https  "$WORK/e-https.env"
 gen https+certbot+redirect "$WORK/e-redir.env"
 gen certbot-bootstrap "$WORK/e-boot.env"
 gen auto-upstream "$WORK/e-auto.env"
+echo "=== 审计放行形状（_ / 通配 + redirect）==="
+gen underscore-redirect "$WORK/e-underscore.env"
+gen wildcard-redirect "$WORK/e-wild.env"
+# 放行形状里不得出现 conflicting server name 告警（精确重复才会出）
+for c in underscore-redirect wildcard-redirect; do
+  printf 'events {}\nhttp {\n' > "$WORK/full-$c.conf"
+  cat "$WORK/$c.conf" >> "$WORK/full-$c.conf"
+  printf '}\n' >> "$WORK/full-$c.conf"
+  warn=$("$ENGINE" run --rm -i -v "$WORK:$WORK:ro" -v "$WORK/full-$c.conf:/etc/nginx/nginx.conf:ro" \
+         docker.io/library/nginx:stable nginx -t 2>&1 | grep -ci 'conflicting server name' || true)
+  [ "$warn" = 0 ] && ok "$c: 无 conflicting server name 告警" || bad "$c: conflicting 告警 $warn 处"
+done
 # 内容守卫：bootstrap 不含 443；redirect 形状含 acme + return 301；全部含 proxy_ssl_verify on
 grep -q 'listen 443' "$WORK/certbot-bootstrap.conf" && bad "bootstrap 无 443" || ok "bootstrap 无 443"
 grep -q 'return 301' "$WORK/https+certbot+redirect.conf" && grep -q 'acme-challenge' "$WORK/https+certbot+redirect.conf" \

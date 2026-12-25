@@ -60,7 +60,6 @@ server {
 
         sub_filter_once off;
         sub_filter_types
-            text/html
             text/css
             text/javascript
             application/javascript

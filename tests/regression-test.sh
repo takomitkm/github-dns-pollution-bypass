@@ -250,6 +250,8 @@ assert_has   "改写目标联动 https://DOMAIN" "$WORK/out.conf" "sub_filter 'h
 assert_not   "绝不出现 proxy_ssl_verify off" "$WORK/out.conf" "proxy_ssl_verify off"
 
 echo "=== T6 P2-3：HTTP_TO_HTTPS_REDIRECT=on 的 SERVER_NAME×DOMAIN 冲突 ==="
+# 2026-12-26 审计修正：真 nginx 1.30.9 实测 server_name 精确匹配优先于通配与 "_"，
+# 所以只有**精确同名**才吞 301；_ 与通配形状放行（旧版误拦为假阳性）。
 mkhttps() {
   cat > "$1" <<EOF
 SERVER_NAME=$2
@@ -268,10 +270,14 @@ mkhttps "$WORK/.env.conf1" "203.0.113.10 ghp.example.org"
 rc=$(rshow "$WORK/.env.conf1"); assert_exit "SERVER_NAME 含 DOMAIN → 拒绝" 1 "$rc"
 assert_msg "拒绝消息点名重复域名" "$WORK/err.txt" "不能包含 DOMAIN"
 mkhttps "$WORK/.env.conf2" "_"
-rc=$(rshow "$WORK/.env.conf2"); assert_exit "SERVER_NAME=_ catch-all → 拒绝" 1 "$rc"
-assert_msg "catch-all 消息" "$WORK/err.txt" "catch-all"
+rc=$(rshow "$WORK/.env.conf2"); assert_exit "SERVER_NAME=_ → 放行（真 nginx 实测精确域名匹配赢 catch-all，301 正常）" 0 "$rc"
 mkhttps "$WORK/.env.conf3" '*.example.org'
-rc=$(rshow "$WORK/.env.conf3"); assert_exit "通配 SERVER_NAME 覆盖 DOMAIN → 拒绝" 1 "$rc"
+rc=$(rshow "$WORK/.env.conf3"); assert_exit "通配覆盖 DOMAIN → 放行（实测精确 ghp.example.org 仍赢通配）" 0 "$rc"
+# 放行形状的结构守卫：第一个 server 必须是代理（默认 server 语义不丢）
+if ENV_FILE="$WORK/.env.conf2" bash "$RENDER" --show 2>/dev/null > "$WORK/u2.conf"; then
+  fsn=$(grep -m1 'server_name' "$WORK/u2.conf" | awk '{print $2}' | tr -d ';')
+  [ "$fsn" = "_" ] && ok "_ 形状代理 server 仍排第一" || bad "_ 形状结构" "first=$fsn"
+fi
 mkhttps "$WORK/.env.conf4" '*.other.org 203.0.113.10'
 assert_exit "通配但不匹配 DOMAIN → 放行" 0 "$(rshow "$WORK/.env.conf4")"
 mkhttps "$WORK/.env.conf5" "203.0.113.10"
