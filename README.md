@@ -7,6 +7,11 @@
 本配置把流量引到一台国内可达的 Nginx，由它直连 GitHub Pages 的**固定 IP**（绕过 DNS），
 并在返回内容里把原站 URL 改写成代理地址，使用户后续的页面、图片、CSS、JS 都继续走代理。
 
+两个可选功能（默认关闭，不改变原行为）：
+
+- **`UPSTREAM_IP_MODE=auto`**：从 GitHub `/meta` 自动发现 Pages IPv4，逐个验证后轮询使用。
+- **`CLIENT_HTTPS_MODE=on`**：给客户端入口加 443 HTTPS（需域名 + 证书；可选 Certbot）。
+
 ---
 
 ## 架构
@@ -14,11 +19,13 @@
 ```
 浏览器 (国内用户)
    │  http://<SERVER_IP>/  (无端口号，走 80)
+   │  或 https://<DOMAIN>/ (CLIENT_HTTPS_MODE=on 时)
    ▼
-Nginx (本配置)  ── 监听 <LISTEN_PORT>
-   │  proxy_pass https://<UPSTREAM_IP>   (固定 IP，绕过 DNS)
+Nginx (本配置)  ── 监听 <LISTEN_PORT> / 443 ssl
+   │  proxy_pass https://<UPSTREAM_IP>            (static 模式：单 IP)
+   │  或 proxy_pass https://ghpages               (auto 模式：upstream 块多 IP 轮询)
    │  Host / SNI = <UPSTREAM_HOST>
-   │  TLS 证书强制验证 (proxy_ssl_verify on)
+   │  上游 TLS 证书强制验证 (proxy_ssl_verify on)
    ▼
 GitHub Pages (<UPSTREAM_HOST>)
    │  返回内容里所有 <UPSTREAM_HOST> 的 URL
@@ -27,46 +34,119 @@ GitHub Pages (<UPSTREAM_HOST>)
 浏览器看到 <REWRITE_TARGET>，站内链接/资源继续走代理
 ```
 
+**两条 TLS 链路互相独立**（不要混淆）：
+
+| 链路 | 谁终止 TLS | 证书验证 |
+|---|---|---|
+| 客户端 → Nginx（`CLIENT_HTTPS_MODE=on`） | Nginx（自有 `DOMAIN` 证书） | 浏览器验证 Nginx 证书 |
+| Nginx → GitHub Pages（始终 HTTPS） | GitHub | Nginx 验证 GitHub 证书（`proxy_ssl_verify on`，**绝不关闭**） |
+
 ---
 
-## 变量清单（你唯一需要改的部分）
+## 变量清单
 
-所有自定义项都在 [`github-pages-proxy.conf.template`](github-pages-proxy.conf.template) 里以 `__VARIABLE__`
-占位符标记。**只有下表这些是你按自己站点/服务器改的，其余配置是通用且应保持的。**
+所有配置走 `.env`（复制 [`.env.example`](.env.example)）。**所有新增变量都有默认值，不填 = 原行为（static + off）。**
 
-| 变量 | 占位符 | 说明 | 本次部署实例值 |
+### 基础（原有）
+
+| 变量 | 默认值 | 说明 | 本次实例值 |
 |---|---|---|---|
-| 监听端口 | `__LISTEN_PORT__` | 用户访问入口端口。**80** = 无需端口号直接访问；被占用才换别的 | `80` |
-| 服务器主机名/IP | `__SERVER_NAME__` | 用户访问你的服务器所用的 Host。纯 IP 填公网 IP；接域名后可填域名（空格分隔多个） | `139.9.101.203` |
-| 上游固定 IP | `__UPSTREAM_IP__` | GitHub Pages 固定 IPv4（见下方「GitHub Pages 固定 IP」），绕过 DNS 的关键 | `185.199.111.153` |
-| 上游 Host/SNI | `__UPSTREAM_HOST__` | 你的 GitHub Pages 域名（`<用户名>.github.io`），用于 `Host` 头与 TLS SNI | `takomitkm.github.io` |
-| CA Bundle 路径 | `__CA_BUNDLE__` | 系统 CA 证书包路径。Debian/Ubuntu 为 `/etc/ssl/certs/ca-certificates.crt`；RHEL/CentOS 为 `/etc/pki/tls/certs/ca-bundle.crt` | `/etc/ssl/certs/ca-certificates.crt` |
-| 改写目标（完整） | `__REWRITE_TARGET__` | 正文里原站 URL 被改写成什么。纯 HTTP = `http://<SERVER_NAME>`；接域名后 = `http://你的域名`；HTTPS 后 = `https://你的域名` | `http://139.9.101.203` |
-| 改写目标（仅主机） | `__REWRITE_TARGET_HOST__` | 协议相对 `//` 形式的改写目标，只写主机名（不含协议） | `139.9.101.203` |
+| `LISTEN_PORT` | `80` | 用户访问入口端口。80 = 无需端口号 | `80` |
+| `SERVER_NAME` | `139.9.101.203` | 用户访问你的服务器所用的 Host（IP 或域名，空格分隔多个） | `139.9.101.203` |
+| `UPSTREAM_HOST` | `takomitkm.github.io` | 你的 GitHub Pages 域名（Host 头 + TLS SNI + sub_filter 源） | `takomitkm.github.io` |
+| `CA_BUNDLE` | `/etc/ssl/certs/ca-certificates.crt` | 系统 CA 证书包（RHEL 系为 `/etc/pki/tls/certs/ca-bundle.crt`） | 同默认 |
+| `REWRITE_TARGET` | 自动推导 | 正文 URL 改写目标。留空：`CLIENT_HTTPS_MODE=on` 且 `DOMAIN` 填了 → `https://DOMAIN`，否则 `http://SERVER_NAME` | `http://139.9.101.203` |
+| `REWRITE_TARGET_HOST` | 自动推导 | `REWRITE_TARGET` 去掉协议的主机部分 | `139.9.101.203` |
 
-**变量之间的约束**（改一个可能连带另一个）：
-- `__REWRITE_TARGET__` 依赖 `__SERVER_NAME__`（纯 IP 访问时二者一致；接域名后用域名）。
-- `__REWRITE_TARGET_HOST__` 是 `__REWRITE_TARGET__` 去掉协议的部分。
-- `__UPSTREAM_HOST__` 出现 4 处（`proxy_set_header Host`、`proxy_ssl_name`、`sub_filter` 的源、`proxy_redirect` 的源），改时要全部同步。
-- `sub_filter` 三条规则的**顺序敏感**：先 `https://` 和 `http://`（全 URL），最后 `//`（协议相对），避免重复替换。
+### 上游 IP 模式（新增）
 
-### 本次部署实例的完整替换值
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `UPSTREAM_IP_MODE` | `static` | `static` = 用 `UPSTREAM_IP` 固定 IP（原行为）；`auto` = 从 GitHub `/meta` 自动发现 + 验证 + 轮询（见下） |
+| `UPSTREAM_IP` | `185.199.111.153` | 仅 `static` 模式生效：固定上游 IP |
 
-| 占位符 | 值 |
-|---|---|
-| `__LISTEN_PORT__` | `80` |
-| `__SERVER_NAME__` | `139.9.101.203` |
-| `__UPSTREAM_IP__` | `185.199.111.153` |
-| `__UPSTREAM_HOST__` | `takomitkm.github.io` |
-| `__CA_BUNDLE__` | `/etc/ssl/certs/ca-certificates.crt` |
-| `__REWRITE_TARGET__` | `http://139.9.101.203` |
-| `__REWRITE_TARGET_HOST__` | `139.9.101.203` |
+### 客户端 HTTPS（新增）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `CLIENT_HTTPS_MODE` | `off` | `off` = 原 HTTP + IP 行为；`on` = 增加 443 HTTPS 入口（需 `DOMAIN` + 证书） |
+| `DOMAIN` | 空 | 仅 `on` 时用：你的域名（HTTPS 入口、证书主机名） |
+| `TLS_CERT_PATH` | 空 | 自备证书 fullchain 路径（与 `TLS_KEY_PATH` 成对；填了就不会用 Certbot） |
+| `TLS_KEY_PATH` | 空 | 自备私钥路径 |
+| `HTTP_TO_HTTPS_REDIRECT` | `off` | `on` = 对 `DOMAIN` 的 HTTP 请求 301 到 https；**公网 IP 的 Host 不跳转**（仍走代理） |
+| `USE_CERTBOT` | `off` | `on` = 用 Certbot + Let's Encrypt（需 `DOMAIN`、`CLIENT_HTTPS_MODE=on`） |
+| `CERTBOT_EMAIL` | 空 | Certbot 账户邮箱（可选） |
+| `CERTBOT_LIVE_DIR` | `/etc/letsencrypt/live` | Certbot 证书目录（推导 `<dir>/<DOMAIN>/fullchain.pem`） |
+
+**变量联动约束**：
+- `UPSTREAM_IP_MODE=auto` 时不使用 `UPSTREAM_IP`（由 `/meta` 发现）。
+- `CLIENT_HTTPS_MODE=on` 时必须提供 `DOMAIN`，且二选一：自备 `TLS_CERT_PATH`/`TLS_KEY_PATH`，或 `USE_CERTBOT=on`。
+- `HTTP_TO_HTTPS_REDIRECT=on` 需 `CLIENT_HTTPS_MODE=on` + `DOMAIN`（否则变量校验直接拒绝）。
+- `USE_CERTBOT=on` 需 `CLIENT_HTTPS_MODE=on` + `DOMAIN`。
+- `REWRITE_TARGET` 留空时自动联动（HTTPS 开启 → `https://DOMAIN`；否则 `http://SERVER_NAME`）。
+- `sub_filter` 三条规则顺序敏感：先 `https://` / `http://`，最后 `//`。
+- **`USE_CERTBOT=on` 时 `render-config` 会在 80 的 server 块里加入**
+  `location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }`（HTTP-01 验证用）。
 
 ---
 
-## GitHub Pages 固定 IP
+## 部署方式
 
-GitHub Pages 官方固定 IPv4（`<用户名>.github.io` 解析到这些之一，**直连 IP 需用 `--resolve` 或 SNI 正确**）：
+### 推荐：`.env` + `render-config.sh`
+
+```bash
+# 1. 安装 Nginx（官方包自带 ngx_http_sub_module + ngx_http_proxy_module，无需重新编译）
+sudo apt-get update && sudo apt-get install -y nginx
+nginx -V 2>&1 | grep -- '--with-http_sub_module'   # 确认模块存在
+
+# 2. 准备配置
+cp .env.example .env
+# 编辑 .env（变量见上表；不填新增项 = static + off，与旧部署一致）
+
+# 3. 生成 -> nginx -t -> 备份旧配置 -> 写入 -> reload（失败自动回滚）
+sudo bash render-config.sh --write
+# 也可以只预览：bash render-config.sh --show
+```
+
+`render-config.sh --write` 的行为：
+1. 变量校验（不合法直接中止，不写）。
+2. 备份现有 `CONF_PATH` 为 `.bak-<时间戳>`。
+3. 写入并 `nginx -t`；**失败则恢复备份**。
+4. `systemctl reload nginx`（**reload 不中断连接**）；失败也回滚。
+
+`CONF_PATH` 默认 `/etc/nginx/conf.d/github-pages-proxy.conf`，`ENV_FILE` 默认 `.env`，都可用环境变量覆盖。
+
+### 手动方式（旧方式，仍可用）
+
+`github-pages-proxy.conf.template` 是旧的 `__VARIABLE__` 占位符模板（仅覆盖基础变量）。
+把占位符替换后放到 `/etc/nginx/conf.d/` 即可；但**新增的两个功能只能用 `.env` + `render-config.sh`**。
+
+### Debian 默认站点冲突
+
+若 Debian nginx 包装了默认站点 `sites-enabled/default`（`listen 80 default_server`），
+会抢占 80 端口。移出它（保留文件）：
+
+```bash
+sudo mv /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default.disabled 2>/dev/null || true
+```
+
+### 云安全组
+
+服务器是云主机时，还需在**云厂商安全组**放行入方向 TCP 端口（80；启用 HTTPS 时再加 443），
+源 `0.0.0.0/0`。服务器本地防火墙（ufw/firewalld/iptables）默认通常放行；安全组是独立一层。
+
+---
+
+## 固定上游 IP 模式（`UPSTREAM_IP_MODE=static`，默认）
+
+```env
+UPSTREAM_IP_MODE=static
+UPSTREAM_IP=185.199.111.153
+```
+
+行为与最初部署完全一致：`proxy_pass https://185.199.111.153`（单 IP）。
+
+GitHub Pages 官方固定 IPv4（`<用户名>.github.io` 解析到这些之一）：
 
 ```
 185.199.108.153
@@ -75,40 +155,180 @@ GitHub Pages 官方固定 IPv4（`<用户名>.github.io` 解析到这些之一�
 185.199.111.153
 ```
 
-用哪个都行，`Host`/`SNI` 正确 GitHub 就会按域名路由。本次用 `185.199.111.153`。
-（这些是 GitHub 官方 Pages 固定 IP；若你的 Pages 用自定义域名 `CNAME`，仍指向这些 IP。）
+**实测（2026-12-25，从 139 服务器亲测）**：这 4 个全部通过完整验证（TLS 证书主机名 = `takomitkm.github.io`、HTTP 200、HTML）。
+
+> 注意：GitHub `/meta` 的 `pages` 字段目前还列出 `192.30.252.153/32`、`192.30.252.154/32`，
+> 但**实测这两个证书 SAN 不含 `takomitkm.github.io`，TLS 主机名验证失败 → 已退役，不可用**。
+> 这也是「不能仅凭 TCP 连通/官方列表就采用」的实例（见下）。
 
 ---
 
-## 部署步骤（Debian/Ubuntu，Nginx 官方包）
+## 自动发现上游 IP 模式（`UPSTREAM_IP_MODE=auto`）
 
-```bash
-# 1. 安装 Nginx（官方包自带 ngx_http_sub_module + ngx_http_proxy_module，无需重新编译）
-sudo apt-get update && sudo apt-get install -y nginx
-nginx -V 2>&1 | grep -- '--with-http_sub_module'   # 确认模块存在
-
-# 2. 复制模板并替换变量（把 __VARIABLE__ 换成你表里的值）
-sudo cp github-pages-proxy.conf.template /etc/nginx/conf.d/github-pages-proxy.conf
-sudo sed -i \
-  -e 's/__LISTEN_PORT__/80/g' \
-  -e 's/__SERVER_NAME__/139.9.101.203/g' \
-  -e 's/__UPSTREAM_IP__/185.199.111.153/g' \
-  -e 's/__UPSTREAM_HOST__/takomitkm.github.io/g' \
-  -e 's|__CA_BUNDLE__|/etc/ssl/certs/ca-certificates.crt|g' \
-  -e 's/__REWRITE_TARGET__/http:\/\/139.9.101.203/g' \
-  -e 's/__REWRITE_TARGET_HOST__/139.9.101.203/g' \
-  /etc/nginx/conf.d/github-pages-proxy.conf
-
-# 3. 若 Debian 默认站点监听 80（listen 80 default_server），移出 sites-enabled 避免冲突
-sudo mv /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default.disabled 2>/dev/null || true
-
-# 4. 语法检查 + 重载
-sudo nginx -t && sudo systemctl reload nginx && sudo systemctl enable nginx
+```env
+UPSTREAM_IP_MODE=auto
 ```
 
+### 工作方式
+
+1. 请求 `https://api.github.com/meta`，**只取 `pages` 字段**（不混入 `web` / `api` / `git` 等其他 CIDR）。
+2. 解析 `pages` 里的 IPv4  CIDR，**只保留 `/32`**（把网段拆成可直接回源的单个 IP）。
+   （`pages` 里也有 IPv6 `/128`，自动忽略；若 future CIDR 不是 `/32` 也会被忽略——只接受单主机网段。）
+3. 对每个候选 IP 做**完整六步验证**（`github-pages-update-ips.sh --check` 或 `render-config`）：
+   1. TCP 443 可连接；
+   2. TLS SNI = `UPSTREAM_HOST`（`takomitkm.github.io`）；
+   3. TLS 证书链验证成功（系统 CA）；
+   4. 证书主机名验证成功（`ssl_verify_result == 0`）；
+   5. HTTP `Host: takomitkm.github.io` 请求目标站；
+   6. 返回 `200` 且内容是 HTML（不像错误页）。
+   **不以 ping / 纯 TCP 连通作为可用依据。**
+4. 通过验证的 IP 写入 `upstream ghpages { server <ip>:443; ... }` 块，`proxy_pass https://ghpages;`
+   — **多 IP 轮询故障切换**；upstream 里全是 IP（**不产生 DNS 查询**）。
+5. 对上游仍保持：`Host` / SNI = 目标域名、`proxy_ssl_verify on`、CA bundle 验证——**不会为连通性关闭证书验证**。
+
+**实测（2026-12-25）**：`/meta` `pages` IPv4 6 条 → 验证通过 **4 条**（`185.199.108.153` ~ `185.199.111.153`），
+`192.30.252.153/154` 失败（证书主机名不匹配）。
+
+### 手动更新与检查
+
+```bash
+cd <部署目录>   # 与 render-config.sh / github-pages-update-ips.sh 同目录，且有 .env
+
+bash github-pages-update-ips.sh --check                # 只发现+验证，不写任何配置（dry-run，stdout 是 IP 列表）
+bash github-pages-update-ips.sh --validate-ip 185.199.111.153   # 单独验证一个候选 IP
+bash github-pages-update-ips.sh --current              # 显示当前 static 配置里的上游 IP
+bash github-pages-update-ips.sh --validate-once        # 验证当前 static 配置里的上游
+bash github-pages-update-ips.sh --apply                # 发现+验证 → 更新配置
+```
+
+`--apply` 的行为（防覆盖）：
+- **auto 模式**：调用 `render-config.sh --write` 重新生成 upstream 块（含备份 + `nginx -t` 失败回滚 + reload）。
+- **static 模式**：只替换 `proxy_pass https://<IP>` 里的 IP（先验证，失败不覆盖；备份 + `nginx -t` 失败回滚 + reload）。
+- 验证失败 / API 不可用 → **不碰现有配置**（实测：API 不可用时配置 hash 不变）。
+
+### 定期检查
+
+用 cron 或 systemd timer 定时跑 `--apply`。cron 示例：
+
+```cron
+# 每天 04:00 检查一次上游 IP（auto 模式；日志见 /var/log/github-pages-proxy/update.log）
+0 4 * * * cd /opt/gh-pages-proxy && ENV_FILE=.env bash github-pages-update-ips.sh --apply >> /var/log/github-pages-proxy/cron.log 2>&1
+```
+
+systemd timer 示例（`/etc/systemd/system/ghp-update-ips.service` + `.timer`）：
+
+```ini
+# ghp-update-ips.service
+[Unit]
+Description=Update GitHub Pages upstream IPs
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/gh-pages-proxy
+Environment=ENV_FILE=.env
+ExecStart=/usr/bin/bash github-pages-update-ips.sh --apply
+```
+```ini
+# ghp-update-ips.timer
+[Unit]
+Description=Daily GitHub Pages upstream IP update
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+### 更新日志
+
+- 路径：`/var/log/github-pages-proxy/update.log`（可用 `LOG_FILE` 覆盖）。
+- 记录：每次检查的时间、候选 IP、每个 IP 通过/失败原因、整体结果、写入/Rollback 结果。
+
 ---
 
-## 验证（从任何能访问服务器的机器）
+## 客户端 HTTPS 入口（`CLIENT_HTTPS_MODE=on`）
+
+**前提**：你需要一个**域名**（DNS A 记录指向服务器公网 IP）和**有效证书**。
+纯 IP + HTTP 模式不提供客户端到服务器的传输加密；没有域名/证书时请保持 `off`。
+
+```env
+CLIENT_HTTPS_MODE=on
+DOMAIN=your.domain.com
+TLS_CERT_PATH=/path/to/fullchain.pem
+TLS_KEY_PATH=/path/to/privkey.pem
+HTTP_TO_HTTPS_REDIRECT=off     # 可选；on = HTTP 的 DOMAIN 请求 301 到 https
+```
+
+`render-config.sh` 会：
+- 保留原有 80 HTTP 入口（`SERVER_NAME`）。
+- **新增独立的 443 ssl server 块**（`server_name DOMAIN`，证书 = `TLS_CERT_PATH/KEY`）。
+- 自动把 `REWRITE_TARGET` 推导为 `https://DOMAIN`（`sub_filter`/`proxy_redirect` 同时改写到 https 域名）。
+- **不影响上游 TLS 配置**（仍是 `proxy_ssl_verify on` + SNI = `UPSTREAM_HOST`）。
+
+### HTTP → HTTPS 跳转（`HTTP_TO_HTTPS_REDIRECT=on`）
+
+- 仅对 `Host = DOMAIN` 的 HTTP 请求 301 到 `https://$host$request_uri`。
+- **不会把公网 IP 的访问错误跳转**：80 端口上代理 server 排在第一位（默认 server），
+  `Host` 为 IP（或任何未匹配域名）→ 走代理，不跳转。实测：IP HTTP 200（无 redirect）、域名 HTTP 301。
+
+### 自签或第三方证书
+
+- 自备证书（自签 / 商业 / 其他 ACME 客户端）直接把 `TLS_CERT_PATH` / `TLS_KEY_PATH` 指过去即可；
+  设置这两项后 `setup-certbot.sh` 会拒绝操作（**不覆盖你的证书**）。
+- 自签证书浏览器会告警（除非手动导入信任）；仅适合测试或内网。
+- 证书过期时：nginx 仍会加载并继续服务（它不校验自身证书过期），但客户端会收到
+  `certificate has expired`（实测）。请用 Certbot 或监控及时续期。
+
+### Certbot + Let's Encrypt（可选）
+
+仅在你启用 HTTPS 且配置了域名时使用；**未启用时不会安装 certbot**。
+
+```env
+CLIENT_HTTPS_MODE=on
+DOMAIN=your.domain.com
+USE_CERTBOT=on
+# 留空 TLS_CERT_PATH/TLS_KEY_PATH（表示用 Certbot 证书）
+# CERTBOT_EMAIL=you@example.com   # 可选
+```
+
+步骤（DNS 已指向本机、安全组已放行 80）：
+
+```bash
+# 1. 安装 certbot（仅显式调用时安装，Debian 官方包）
+sudo bash setup-certbot.sh --install
+
+# 2. 生成含 acme-challenge location 的 nginx 配置并 reload
+#    （USE_CERTBOT=on 时 render-config 会自动加 webroot location）
+sudo bash render-config.sh --write
+#    注：此时证书还没申请到，render-config 的证书存在性校验会失败——
+#    首次请先跑第 3 步申请证书（config 生成可先用旧的 —— 见下文「首次签发顺序」）
+
+# 3. 申请证书（HTTP-01 webroot）：成功后自动设 deploy-hook = systemctl reload nginx
+sudo bash setup-certbot.sh --issue
+
+# 4. 再次 render-config --write（这次证书已存在，校验通过；443 生效）
+sudo bash render-config.sh --write
+
+# 5. 查看证书
+sudo bash setup-certbot.sh --status
+```
+
+**首次签发顺序**（`USE_CERTBOT=on` 但还没有证书时）：
+`render-config.sh` 的变量校验要求证书文件存在，所以首次要先把带 acme-challenge location 的
+80 配置上起来——推荐：
+1. 先用 `USE_CERTBOT=on` + `CLIENT_HTTPS_MODE=off` 生成 80 配置（此组合不要求证书，
+   但 `USE_CERTBOT=on` 时 acme location 仍会写入 80 server 块）→ `render-config.sh --write`；
+2. `setup-certbot.sh --issue` 拿证书；
+3. 再把 `CLIENT_HTTPS_MODE=on` 打开 → `render-config.sh --write`。
+
+**续期**：
+- Debian 的 `certbot` 包自带 `certbot.timer`（systemd 定时续期）。
+- `--issue` 带 `--deploy-hook "systemctl reload nginx"`：**续期成功后自动 reload nginx**。
+- `--keep-until-expiring`：已有有效证书不会被重复签发/覆盖。
+- **续期失败不破坏现有 HTTPS**：certbot 续期失败会保留旧证书文件，nginx 继续用旧证书服务。
+
+---
+
+## 原有 HTTP + IP 部署方式（快速验证）
 
 ```bash
 # 首页：应 200，且响应里无 <UPSTREAM_HOST> 残留
@@ -119,37 +339,59 @@ curl -sSI http://139.9.101.203/about | grep -i location
 curl -sS http://139.9.101.203/ | grep -c 'takomitkm.github.io'
 ```
 
-**注意**：若服务器是云厂商（华为云/阿里云/腾讯云…），还需在**云安全组**放行监听端口
-（入方向 TCP `<LISTEN_PORT>`，源 `0.0.0.0/0`）。服务器本地防火墙（ufw/firewalld/iptables）
-默认通常放行，安全组是独立的一层。
+HTTP 入口也可用 HTTPS 入口（启用后）：
+
+```bash
+curl -v https://your.domain.com/
+curl -sSI https://your.domain.com/about | grep -i location
+```
 
 ---
 
-## 接入你自己的域名
+## 故障排查
 
-### HTTP（不带端口，推荐先做）
-```bash
-# 1. DNS：域名 A 记录指向 <SERVER_IP>（如 139.9.101.203）
-# 2. server_name 加域名：server_name 139.9.101.203 你的域名.com;
-# 3. 改写目标改成域名：__REWRITE_TARGET__ = http://你的域名.com
-#    __REWRITE_TARGET_HOST__ = 你的域名.com
-sudo nginx -t && sudo systemctl reload nginx
-```
-此时访问 `http://你的域名.com/`（无需指定端口，DNS 指向 IP 即走 80）。
+| 症状 | 可能原因 | 处理 |
+|---|---|---|
+| 公网 IP 访问超时（服务器内 127.0.0.1 正常） | 云安全组未放行端口 | 控制台放行入方向 TCP 80（HTTPS 加 443） |
+| 502 Bad Gateway + `upstream SSL certificate verify error` | 缺 `proxy_ssl_trusted_certificate` 或 CA 路径错 | 检查 `CA_BUNDLE`、`proxy_ssl_verify on` 的 CA；**不要关验证** |
+| 502 + `no live upstreams` / 连不上 | upstream IP 全失效或不可达 | `--check` 看验证结果；`--validate-ip <ip>` 排查；static 模式换 IP |
+| 页面里仍出现 `takomitkm.github.io` URL | `sub_filter_types` 没覆盖该 MIME，或 `sub_filter` 未生效（上游被压缩） | 确认 `Accept-Encoding ""`、该 MIME 在 `sub_filter_types`；正文文字里的仓库名（非 URL）属正常保留 |
+| 301/302 跳到原 GitHub 域名 | `proxy_redirect` 没匹配 | 确认 `proxy_redirect` 两条规则与上游 Host 一致；看 `Location` 实际值 |
+| HTTPS 握手失败 / 浏览器证书错误 | 证书域名不匹配、过期、或证书链不完整 | `openssl x509 -in <cert> -noout -subject -dates`；用 fullchain；`setup-certbot.sh --status` |
+| HTTP→HTTPS 把公网 IP 也跳走了 | 配置被手改（跳转 server 排在前面成了默认 server） | 用 `render-config.sh --write` 重新生成（代理 server 必须第一个） |
+| 启用 HTTPS 后 IP 访问失效 | `server_name`/默认 server 顺序错 | 同上看生成配置；`CLIENT_HTTPS_MODE=off` 可回退 |
+| `duplicate MIME type "text/html"` 警告 | `sub_filter_types` 里重复写 `text/html` | 去掉它（`text/html` 是默认类型，无需列出；render-config 已不列） |
+| `nginx -t` 失败 | 生成配置有语法/证书错误 | `render-config.sh --write` 会回滚；看它打印的 nginx -t 输出 |
+| 自动更新后没变化 | 发现/验证无通过的 IP | 看 `/var/log/github-pages-proxy/update.log`；API 不可用或全部 IP 验证失败都会保留原配置 |
+| `--check` 很慢 | 逐个 IP 做完整 TLS+HTTP 验证（每个 ~1s） | 正常现象 |
 
-### HTTPS（接域名后推荐）
-```bash
-sudo apt-get install -y certbot python3-certbot-nginx
-sudo certbot --nginx -d 你的域名.com     # 自动加 443 监听 + 证书 + HTTP→HTTPS 跳转
-# 然后把 __REWRITE_TARGET__ 改成 https://你的域名.com，reload
-```
-`certbot --nginx` 会自动改配置加 443；之后把 `sub_filter`/`proxy_redirect` 的改写目标改为
-`https://你的域名.com` 保持一致。
+**日志位置**：
+- nginx：`/var/log/nginx/github-pages-proxy.error.log`、`github-pages-proxy.access.log`
+  （HTTPS 入口：`github-pages-proxy-https.*`）
+- 自动更新：`/var/log/github-pages-proxy/update.log`
 
 ---
 
-## 已实测（本次部署，2026-12-25）
+## 安全限制
 
+- **HTTPS 入口需要域名和有效证书**；没有域名/证书时 `CLIENT_HTTPS_MODE=on` 的变量校验会失败。
+- **纯 IP + HTTP 模式不提供客户端到服务器的传输加密**；中间链路上的内容可被窥探/篡改。
+- **上游 TLS 验证与客户端 HTTPS 是两条独立的 TLS 链路**：`CLIENT_HTTPS_MODE` 只影响下游（浏览器→Nginx），
+  上游（Nginx→GitHub）始终 HTTPS 且 `proxy_ssl_verify on`，**任何情况下都不关闭上游证书验证**。
+- **GitHub Pages IP 自动发现不意味着这些 IP 全部都能保证目标站点回源成功**：
+  `/meta` 只是官方公布的网段，是否可用取决于证书主机名、站点是否存在于该 IP 等；
+  本项目的 `auto` 模式**必须通过六步验证才采用**（实测 `192.30.252.x` 就因证书不匹配被剔除）。
+- 不代理任意用户指定的上游地址：上游 IP 固定为上一步发现的 Pages IPv4（或 static 指定值），
+  `auto` 候选只来自 GitHub 官方 `/meta` 的 `pages` 字段。
+- 不修改 GitHub Pages 仓库内容；不依赖用户改 DNS/Hosts/浏览器配置。
+- `proxy_ssl_verify off` 永远不要用（本配置与文档都不提供该选项）。
+- 证书私钥请保持 600 权限；`.env` 里不放敏感证书内容（只放路径）。
+
+---
+
+## 已实测（2026-12-25，真实服务器 139.9.101.203）
+
+### 原有功能（static/off）
 | 测试 | 结果 |
 |---|---|
 | `http://139.9.101.203/`（无端口号） | HTTP 200，残留 `<UPSTREAM_HOST>` 0 处 |
@@ -161,24 +403,58 @@ sudo certbot --nginx -d 你的域名.com     # 自动加 443 监听 + 证书 + H
 | atom.xml | 26 个 URL 改写成功；残留 1 处为文章正文文本（非链接，正确保留） |
 | 上游 TLS | `--resolve` 直连验证通过，HTTP 200 |
 
+### 新功能测试矩阵（实际结果）
+| 上游 IP 模式 | 客户端 HTTPS | 预期 | 实测结果 |
+|---|---|---|---|
+| static | off | 原有功能正常 | **PASS**（200 / 残留 0 / 二级页 200） |
+| auto | off | 自动发现和验证正常 | **PASS**（upstream 4 IP，`/` 200 残留 0） |
+| static | on | HTTPS 入口正常 | **PASS**（443 ssl 200，atom 26 处改写为 `https://DOMAIN`；80 仍 200） |
+| auto | on | 两个功能同时正常 | **PASS**（auto upstream + 443 + 80；跳转 IP 不误跳） |
+
+### 异常路径测试（实际结果）
+| 场景 | 实测结果 |
+|---|---|
+| GitHub API 不可用 | `--apply` exit 1，**配置 md5 不变**（未覆盖） |
+| 上游 IP 失效 | `--validate-ip 127.0.0.1` → INVALID（curl 60 / 连接失败） |
+| TLS 证书验证失败/主机名不匹配 | `--validate-ip 192.30.252.153` → INVALID（证书主机名不匹配） |
+| SITE 与证书不匹配 | `SITE=wrong.example.com --validate-ip 185.199.108.153` → INVALID |
+| 上游 301/302/307/308 | mock 上游 302/307/308 → Location 均改写为 `http://139.9.101.203/target/`（无原域） |
+| sub_filter HTML/CSS/JS/XML | mock 上游：HTML 绝对+协议相对、CSS、JS、XML 全部改写成功，0 残留（15/15 PASS） |
+| HTTPS 证书过期 | 客户端 `curl --cacert` 报 `certificate has expired`；nginx 仍加载/可服务（`-k` 200） |
+| Certbot 续期失败 | 设计：certbot 保留旧证书 + deploy-hook 只 reload；**未做真实续期失败演练**（无真实域名） |
+| nginx 配置测试失败 | 坏证书 → `--write` 回滚：配置 md5 不变，服务仍 200（`exit=1`） |
+| 自动更新期间服务中断 | 30 次请求全部 200（update 同时进行） |
+| 未启用 HTTPS 时 IP 访问 | static/off 下 `http://139.9.101.203/` 200 / 残留 0（443 未监听） |
+| Certbot 守卫 | USE_CERTBOT=off / CLIENT_HTTPS_MODE=off / DOMAIN 空 / 自备证书 → 全部拒绝；证书缺失 → render 校验拦截 |
+
+> **未实测（NOT TESTED）**：Certbot 真实签发/续期（需真实域名 DNS 指向本机 + 公网 80 验证，
+> 本环境无域名）；浏览器图形自动化验证（Agent 环境无图形浏览器）。
+> 相关脚本逻辑（守卫、变量校验、acme location 生成、deploy-hook）均已实测。
+
 ---
 
 ## 文件
 
 | 文件 | 用途 |
 |---|---|
-| [`github-pages-proxy.conf.template`](github-pages-proxy.conf.template) | **模板**（占位符版本，改这个） |
-| [`github-pages-proxy.conf`](github-pages-proxy.conf) | 本次部署实例（已填好变量） |
-| [`deploy-github-pages-proxy.sh`](deploy-github-pages-proxy.sh) | 幂等部署脚本（在服务器上跑） |
+| [`.env.example`](.env.example) | **完整配置示例**（所有变量 + 默认值/说明） |
+| [`render-config.sh`](render-config.sh) | 配置生成器：读 `.env` → 校验 → 生成 → 备份 → `nginx -t` → 回滚保护 → reload |
+| [`github-pages-update-ips.sh`](github-pages-update-ips.sh) | 上游 IP 自动发现 + 验证 + 更新（`--check` / `--apply` / `--validate-ip` / `--current` / `--validate-once`） |
+| [`setup-certbot.sh`](setup-certbot.sh) | 可选 Certbot 集成（`--install` / `--issue` / `--status`；不覆盖自备证书） |
+| [`github-pages-proxy.conf`](github-pages-proxy.conf) | 本次部署实例（static/off，已填好变量） |
+| [`github-pages-proxy.conf.template`](github-pages-proxy.conf.template) | 旧的手动模板（占位符，仅基础变量） |
+| [`deploy-github-pages-proxy.sh`](deploy-github-pages-proxy.sh) | 初始部署脚本（v1，static/off） |
 | [`test-github-pages-proxy.sh`](test-github-pages-proxy.sh) | 从本机验证脚本 |
-| [`DEPLOYMENT.md`](DEPLOYMENT.md) | 完整部署记录（含回滚命令） |
+| [`tests/mock-upstream-test.sh`](tests/mock-upstream-test.sh) | 用本地 mock 上游验证 sub_filter 各 MIME + 3xx `proxy_redirect`（服务器上跑） |
+| [`DEPLOYMENT.md`](DEPLOYMENT.md) | 初始部署记录（含回滚命令） |
 
 ---
 
 ## 技术约束
 
-- 普通 **Nginx**（官方包），不重新编译、不用 OpenResty、不用 Lua。
+- 普通 **Nginx**（Debian 官方包），不重新编译、不用 OpenResty、不用 Lua、不用第三方 Nginx 模块。
 - 只用官方 `ngx_http_sub_module`（`sub_filter`）+ `ngx_http_proxy_module`（`proxy_pass`/`proxy_redirect`）。
 - 上游 **TLS 证书强制验证**（`proxy_ssl_verify on`），绝不关闭。
-- 下游 HTTP（无证书时不伪造 HTTPS）；接域名后可 `certbot` 升级 HTTPS。
-- 不代理任意用户指定的上游地址（上游 IP 硬编码为 GitHub Pages 固定 IP）。
+- 下游 HTTP + IP 默认；`CLIENT_HTTPS_MODE=on` 才加 HTTPS（需域名+证书，证书不伪造）。
+- 不代理任意用户指定的上游地址（上游 IP 为 GitHub Pages 固定 IP 或 `/meta pages` 验证结果）。
+- 未启用的功能不引入额外依赖（`auto` 只用 curl + python3 解析 JSON；`CLIENT_HTTPS_MODE=on` 的 Certbot 仅在显式 `setup-certbot.sh --install` 时安装）。

@@ -1,4 +1,6 @@
-# 用户明确指示不备份——本目录仅保留一份现场可选恢复材料，
-# 不进版本控制。如需彻底删除请运行：
-#   pwsh -File scripts/recycle.ps1 -Path backup/tspoc-teardown-backup-20261225-004143.tar.gz
-backup/
+# 本地环境配置（从 .env.example 复制；含路径等本机配置，不入库）
+.env
+
+# 配置备份 / 临时文件
+*.bak-*
+*.tmp
