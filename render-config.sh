@@ -122,10 +122,31 @@ fi
 if [ "$HTTP_TO_HTTPS_REDIRECT" = on ]; then
   [ "$CLIENT_HTTPS_MODE" = on ] || fail "HTTP_TO_HTTPS_REDIRECT=on 需要 CLIENT_HTTPS_MODE=on"
   [ -n "$DOMAIN" ] || fail "HTTP_TO_HTTPS_REDIRECT=on 需要 DOMAIN"
+  # 冲突检查：HTTP_TO_HTTPS_REDIRECT=on 时 80 端口有两个 server——
+  # 代理 server（server_name $SERVER_NAME，排第一即默认 server）与跳转 server
+  # （server_name $DOMAIN）。若 SERVER_NAME 里出现 DOMAIN 本身、或用了 `_`/通配符
+  # 这类会吞掉 DOMAIN 的匹配，域名请求会先命中代理 server 而永不跳转（静默失效）。
+  if [ -n "$DOMAIN" ]; then
+    sn_arr=()
+    IFS=' ' read -r -a sn_arr <<< "$SERVER_NAME"
+    for sn in "${sn_arr[@]}"; do
+      if [ "$sn" = "$DOMAIN" ]; then
+        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 不能包含 DOMAIN（'$DOMAIN'）：代理 server 排第一会吞掉域名请求，301 跳转永不生效。从 SERVER_NAME 移除该域名，或改用其子域名/不同名。"
+      elif [ "$sn" = "_" ] || [ "$sn" = "*" ]; then
+        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 不能用 '$sn'（catch-all）：所有 Host 都命中代理 server，DOMAIN 的 301 跳转永不生效。"
+      elif [[ "$sn" == *\** ]] && [[ "$DOMAIN" == ${sn//./\\.} ]]; then
+        # 通配符名（如 *.example.org）恰好匹配 DOMAIN 时同样吞掉跳转
+        fail "HTTP_TO_HTTPS_REDIRECT=on 时 SERVER_NAME 的通配项 '$sn' 会匹配 DOMAIN '$DOMAIN'：域名请求命中代理 server，301 跳转失效。把 DOMAIN 从通配范围里排除或关掉跳转。"
+      fi
+    done
+  fi
 fi
 
 if [ "$USE_CERTBOT" = on ]; then
-  [ "$CLIENT_HTTPS_MODE" = on ] || fail "USE_CERTBOT=on 需要 CLIENT_HTTPS_MODE=on"
+  # 首次签发（bootstrap）允许 CLIENT_HTTPS_MODE=off：此组合只往 80 server 块写
+  # acme-challenge location、不开 443，供 setup-certbot.sh --issue 走 HTTP-01 拿证书；
+  # 拿到证书后再置 CLIENT_HTTPS_MODE=on 重新 render（此时证书存在性校验生效）。
+  # 安全校验不放松：CLIENT_HTTPS_MODE=on 时证书必须存在（上面的分支已拦截）。
   [ -n "$DOMAIN" ] || fail "USE_CERTBOT=on 需要 DOMAIN"
 fi
 
@@ -149,12 +170,14 @@ fi
 # ── 上游块：auto 用 upstream 轮询（IP 直连零 DNS），static 用单 IP ──
 # auto 模式从 /meta 自动发现（调用 update 脚本的发现+验证，只读）
 # update 脚本 stdout 只有 IP 列表（日志走 stderr），tail -1 取最后一行即结果
+# SITE 显式传 UPSTREAM_HOST：验证目标必须与 .env 的 UPSTREAM_HOST 联动，
+# 换站点后不会拿旧默认域名验证新站点 IP（ENV_FILE 一并传递，两处读同一 .env）。
 build_upstream() {
   local ips=""
   if [ "$UPSTREAM_IP_MODE" = auto ]; then
     local updater
     updater="$(dirname "$0")/github-pages-update-ips.sh"
-    ips=$(bash "$updater" --check 2>/dev/null | tail -1 | tr ' ' '\n' | grep -E '^[0-9.]+$' | tr '\n' ' ')
+    ips=$(SITE="$UPSTREAM_HOST" ENV_FILE="$ENV_FILE" bash "$updater" --check 2>/dev/null | tail -1 | tr ' ' '\n' | grep -E '^[0-9.]+$' | tr '\n' ' ')
     ips="${ips% }"
     if [ -z "$ips" ]; then
       echo "错误: auto 模式发现+验证无通过 IP" >&2
@@ -394,7 +417,12 @@ case "${1:-}" in
     ;;
   --write)
     cfg=$(generate) || exit 1
-    # 备份旧配置
+    # 安全临时文件：root 运行时防 /tmp / 目标目录可预测文件名 + 符号链接攻击
+    # nginx -t 日志放系统临时目录（mktemp -d 0700），写入用的 tmp 放 CONF_PATH 同目录
+    # （同文件系统才能 mv 原子替换），trap 统一清理。
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/ghp-render.XXXXXX") || { echo "错误: mktemp 失败" >&2; exit 1; }
+    trap 'rm -rf "$WORK"' EXIT
+    nginxlog="$WORK/nginx-t.log"
     bak=""
     if [ -f "$CONF_PATH" ]; then
       bak="${CONF_PATH}.bak-$(date '+%Y%m%d-%H%M%S')"
@@ -403,23 +431,20 @@ case "${1:-}" in
     fi
     # 写入目标位置（conf.d 内，nginx 才会 include 它），然后 nginx -t；
     # 失败则从备份恢复（conf.d 是 http 块 include 的片段，不能 -c 单独测）
-    tmp="$CONF_PATH.tmp"
+    tmp=$(mktemp "${CONF_PATH}.tmp.XXXXXX") || { echo "错误: mktemp 失败" >&2; exit 1; }
     printf '%s\n' "$cfg" > "$tmp"
-    if [ -n "$bak" ]; then
-      cp "$bak" "$CONF_PATH"   # 先保持旧配置在位，只替换 tmp 做检查？下面直接原子替换
-    fi
     # 原子替换：把 tmp mv 到 CONF_PATH，再 nginx -t，失败恢复
     mv "$tmp" "$CONF_PATH"
-    if nginx -t >/tmp/render-nginx-t.$$ 2>&1; then
+    if nginx -t >"$nginxlog" 2>&1; then
       echo "nginx -t 通过"
     else
       echo "=== nginx -t 失败，恢复旧配置 ===" >&2
-      cat /tmp/render-nginx-t.$$
+      cat "$nginxlog"
       [ -n "$bak" ] && cp "$bak" "$CONF_PATH"
-      rm -f /tmp/render-nginx-t.$$
+      rm -rf "$WORK"
       exit 1
     fi
-    rm -f /tmp/render-nginx-t.$$
+    rm -rf "$WORK"
     if systemctl reload nginx >/dev/null 2>&1; then
       echo "已写入并 reload: $CONF_PATH"
     else

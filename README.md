@@ -74,15 +74,19 @@ GitHub Pages (<UPSTREAM_HOST>)
 | `TLS_CERT_PATH` | 空 | 自备证书 fullchain 路径（与 `TLS_KEY_PATH` 成对；填了就不会用 Certbot） |
 | `TLS_KEY_PATH` | 空 | 自备私钥路径 |
 | `HTTP_TO_HTTPS_REDIRECT` | `off` | `on` = 对 `DOMAIN` 的 HTTP 请求 301 到 https；**公网 IP 的 Host 不跳转**（仍走代理） |
-| `USE_CERTBOT` | `off` | `on` = 用 Certbot + Let's Encrypt（需 `DOMAIN`、`CLIENT_HTTPS_MODE=on`） |
+| `USE_CERTBOT` | `off` | `on` = 用 Certbot + Let's Encrypt（需 `DOMAIN`；`CLIENT_HTTPS_MODE=off` 为首次签发 bootstrap，见下） |
 | `CERTBOT_EMAIL` | 空 | Certbot 账户邮箱（可选） |
 | `CERTBOT_LIVE_DIR` | `/etc/letsencrypt/live` | Certbot 证书目录（推导 `<dir>/<DOMAIN>/fullchain.pem`） |
 
 **变量联动约束**：
-- `UPSTREAM_IP_MODE=auto` 时不使用 `UPSTREAM_IP`（由 `/meta` 发现）。
-- `CLIENT_HTTPS_MODE=on` 时必须提供 `DOMAIN`，且二选一：自备 `TLS_CERT_PATH`/`TLS_KEY_PATH`，或 `USE_CERTBOT=on`。
+- `UPSTREAM_IP_MODE=auto` 时不使用 `UPSTREAM_IP`（由 `/meta` 发现）；
+  `github-pages-update-ips.sh` 的验证目标站点**与 `UPSTREAM_HOST` 联动**（优先级：显式 `SITE=` 环境变量 > `.env` 的 `UPSTREAM_HOST` > 默认 `takomitkm.github.io`）。换站点后不需要两处分别改。
+- `CLIENT_HTTPS_MODE=on` 时必须提供 `DOMAIN`，且二选一：自备 `TLS_CERT_PATH`/`TLS_KEY_PATH`，或 `USE_CERTBOT=on`（此时校验 `CERTBOT_LIVE_DIR/DOMAIN/fullchain.pem` 存在——首次签发还没证书时用下面的 bootstrap 组合）。
 - `HTTP_TO_HTTPS_REDIRECT=on` 需 `CLIENT_HTTPS_MODE=on` + `DOMAIN`（否则变量校验直接拒绝）。
-- `USE_CERTBOT=on` 需 `CLIENT_HTTPS_MODE=on` + `DOMAIN`。
+  且此时 `SERVER_NAME` 不能包含 `DOMAIN`、不能是 `_` 或恰好覆盖 `DOMAIN` 的通配名——
+  否则域名请求先命中排第一的代理 server，301 跳转静默失效（变量校验直接拒绝并说明原因）。
+- `USE_CERTBOT=on` 需 `DOMAIN`；`CLIENT_HTTPS_MODE` 允许 `off`（**首次签发 bootstrap**：
+  只生成带 acme-challenge location 的 80 配置，不开 443，见「Certbot + Let's Encrypt」）。
 - `REWRITE_TARGET` 留空时自动联动（HTTPS 开启 → `https://DOMAIN`；否则 `http://SERVER_NAME`）。
 - `sub_filter` 三条规则顺序敏感：先 `https://` / `http://`，最后 `//`。
 - **`USE_CERTBOT=on` 时 `render-config` 会在 80 的 server 块里加入**
@@ -188,6 +192,7 @@ UPSTREAM_IP_MODE=auto
 
 **实测（2026-12-25）**：`/meta` `pages` IPv4 6 条 → 验证通过 **4 条**（`185.199.108.153` ~ `185.199.111.153`），
 `192.30.252.153/154` 失败（证书主机名不匹配）。
+（2026-12-26 从本机 WSL 出口复测 6 条全通过——可用性随出口而异，见上文「固定上游 IP 模式」复测补充。）
 
 ### 手动更新与检查
 
@@ -282,8 +287,10 @@ HTTP_TO_HTTPS_REDIRECT=off     # 可选；on = HTTP 的 DOMAIN 请求 301 到 ht
 
 仅在你启用 HTTPS 且配置了域名时使用；**未启用时不会安装 certbot**。
 
+**首次签发（bootstrap）**——证书还没有时，`.env` 先这样写：
+
 ```env
-CLIENT_HTTPS_MODE=on
+CLIENT_HTTPS_MODE=off        # 首次签发阶段：只上 80（HTTP-01 走 80，不需要 443）
 DOMAIN=your.domain.com
 USE_CERTBOT=on
 # 留空 TLS_CERT_PATH/TLS_KEY_PATH（表示用 Certbot 证书）
@@ -296,29 +303,27 @@ USE_CERTBOT=on
 # 1. 安装 certbot（仅显式调用时安装，Debian 官方包）
 sudo bash setup-certbot.sh --install
 
-# 2. 生成含 acme-challenge location 的 nginx 配置并 reload
-#    （USE_CERTBOT=on 时 render-config 会自动加 webroot location）
+# 2. 用上面的 bootstrap 组合（CLIENT_HTTPS_MODE=off）生成含 acme-challenge location
+#    的 80 配置并 reload。此组合不开 443、不要求证书存在，校验直接通过。
 sudo bash render-config.sh --write
-#    注：此时证书还没申请到，render-config 的证书存在性校验会失败——
-#    首次请先跑第 3 步申请证书（config 生成可先用旧的 —— 见下文「首次签发顺序」）
 
-# 3. 申请证书（HTTP-01 webroot）：成功后自动设 deploy-hook = systemctl reload nginx
+# 3. 申请证书（HTTP-01 webroot 走 80）：成功后自动设 deploy-hook = systemctl reload nginx
 sudo bash setup-certbot.sh --issue
 
-# 4. 再次 render-config --write（这次证书已存在，校验通过；443 生效）
+# 4. 把 CLIENT_HTTPS_MODE 改成 on，再 render-config --write
+#    （证书已存在 → 校验通过；443 生效，证书路径自动推导为
+#      CERTBOT_LIVE_DIR/DOMAIN/fullchain.pem + privkey.pem）
 sudo bash render-config.sh --write
 
 # 5. 查看证书
 sudo bash setup-certbot.sh --status
 ```
 
-**首次签发顺序**（`USE_CERTBOT=on` 但还没有证书时）：
-`render-config.sh` 的变量校验要求证书文件存在，所以首次要先把带 acme-challenge location 的
-80 配置上起来——推荐：
-1. 先用 `USE_CERTBOT=on` + `CLIENT_HTTPS_MODE=off` 生成 80 配置（此组合不要求证书，
-   但 `USE_CERTBOT=on` 时 acme location 仍会写入 80 server 块）→ `render-config.sh --write`；
-2. `setup-certbot.sh --issue` 拿证书；
-3. 再把 `CLIENT_HTTPS_MODE=on` 打开 → `render-config.sh --write`。
+> 首次签发为什么必须先跑第 2 步：certbot 的 webroot 验证要求 80 端口上已存在
+> `/.well-known/acme-challenge/` 这个 location，而它由 `render-config.sh` 在
+> `USE_CERTBOT=on` 时写入。所以顺序固定为 **80 配置上起来 → 签发 → 打开 443**。
+> `CLIENT_HTTPS_MODE=off` + `USE_CERTBOT=on` 是合法组合（bootstrap 专用）；
+> `CLIENT_HTTPS_MODE=on` 时仍强制要求证书文件存在（安全校验没有放松）。
 
 **续期**：
 - Debian 的 `certbot` 包自带 `certbot.timer`（systemd 定时续期）。
@@ -425,11 +430,49 @@ curl -sSI https://your.domain.com/about | grep -i location
 | nginx 配置测试失败 | 坏证书 → `--write` 回滚：配置 md5 不变，服务仍 200（`exit=1`） |
 | 自动更新期间服务中断 | 30 次请求全部 200（update 同时进行） |
 | 未启用 HTTPS 时 IP 访问 | static/off 下 `http://139.9.101.203/` 200 / 残留 0（443 未监听） |
-| Certbot 守卫 | USE_CERTBOT=off / CLIENT_HTTPS_MODE=off / DOMAIN 空 / 自备证书 → 全部拒绝；证书缺失 → render 校验拦截 |
+| Certbot 守卫 | USE_CERTBOT=off / DOMAIN 空 / 自备证书 → 全部拒绝；`CLIENT_HTTPS_MODE=on` 且证书缺失 → render 校验拦截 |
 
-> **未实测（NOT TESTED）**：Certbot 真实签发/续期（需真实域名 DNS 指向本机 + 公网 80 验证，
-> 本环境无域名）；浏览器图形自动化验证（Agent 环境无图形浏览器）。
-> 相关脚本逻辑（守卫、变量校验、acme location 生成、deploy-hook）均已实测。
+---
+
+## 修复回归（2026-12-26）
+
+针对 5 个源码审查问题的一次针对性修复。`tests/regression-test.sh`（离线，桩网络/certbot/nginx）
+覆盖全部修复点；`tests/nginx-t-test.sh` 用真实 nginx 容器校验生成配置。
+
+| 问题 | 修复 | 验证 |
+|---|---|---|
+| **P1** `--check` 目标域名与 `UPSTREAM_HOST` 脱节 | `github-pages-update-ips.sh` 从 `.env` 读 `UPSTREAM_HOST`（优先级 `SITE=` > `.env UPSTREAM_HOST` > 默认）；`render-config` auto 调用时显式 `SITE="$UPSTREAM_HOST"` | 桩测：目标=`mybrand.github.io` 非默认；真实网络：`.env UPSTREAM_HOST=不存在站点 → --validate-ip exit 1(404)`，改回真实站点 `→ exit 0 VALID` |
+| **P1** README 首次签发组合被脚本拒绝 | `USE_CERTBOT=on + CLIENT_HTTPS_MODE=off` 改为合法 bootstrap（只写 80+acme，不开 443）；`setup-certbot.sh` 守卫放宽允许 off 下 `--issue` | 桩测：bootstrap 生成成功且含 acme、无 443、无 ssl_certificate；端到端 render→issue→render 三步 exit 全 0 |
+| **P2** `--check` 失败仍 exit 0 | 失败路径 `exit 1`（成功 stdout 末行 IP 列表契约不变） | 桩测：meta 失败/全部 TLS 失败→exit 1；部分通过→exit 0 且末行 IP 列表原样 |
+| **P2** root 下 `/tmp` 可预测文件名 | 全部改 `mktemp -d` 私有目录 + 随机后缀（update/render 各自），`trap` 统一清理 | 桩测：源码无 `/tmp/ghp-*` / `$CONF.tmp`；`curl -o` 实测落 mktemp 目录；预置旧名 symlink 不被跟随；跑完临时目录清零 |
+| **P2** `HTTP_TO_HTTPS_REDIRECT=on` 时 SERVER_NAME×DOMAIN 重复匹配 | 新增校验：`SERVER_NAME` 含 DOMAIN / 为 `_` / 通配覆盖 DOMAIN → 拒绝并说明；redirect=off 不拦 | 桩测：三种冲突全拒绝，非匹配通配/纯 IP 放行；代理 server 仍排 301 server 之前 |
+
+**安全校验未放松**（回归项）：`CLIENT_HTTPS_MODE=on` 时证书存在性仍强制；
+`HTTP_TO_HTTPS_REDIRECT=on` 仍需 `CLIENT_HTTPS_MODE=on`；`setup-certbot` 自备证书/无 DOMAIN 仍拒绝；
+`proxy_ssl_verify on` 全形状保持，无 `off`。
+
+**默认/static/off 行为兼容**（回归项）：无 `.env` 全默认、显式 static/off 生成的配置与修复前逐字一致
+（时间戳除外，`diff` 验证）。
+
+**验证矩阵**（2026-12-26）：
+
+| 手段 | 结果 |
+|---|---|
+| `bash -n` 三脚本 | 全 OK |
+| `tests/regression-test.sh` @ Git Bash | PASS=73 FAIL=0 |
+| `tests/regression-test.sh` @ WSL Ubuntu（Linux bash） | PASS=73 FAIL=0 |
+| `tests/nginx-t-test.sh`（5 形状真 `nginx -t`）@ podman nginx:1.30.9 | static/https/https+certbot+redirect/certbot-bootstrap/auto-upstream 全 rc=0，无 duplicate MIME |
+| bootstrap 配置实服务 ACME token | 容器内 curl `/.well-known/acme-challenge/tok123` → **200**，返回 token 内容 |
+| 真实网络 `--check`（`api.github.com/meta`）| 6 候选全通过验证、exit 0（192.30.252.x 本次通过，与 12-25 不同，见「固定上游 IP 模式」复测补充） |
+
+> **2026-12-26 复测补充**：README「固定上游 IP 模式」早前（2026-12-25，139 服务器出口）实测
+> `192.30.252.153/154` TLS 主机名验证失败；本次从本机 WSL 出口跑真实 `--check`，这两个 IP
+> **通过**了完整六步验证。结论：这两个 IP 的可用性随网络出口/边缘节点而异（这正是
+> 「必须逐个验证、不能仅凭官方列表采用」的又一实例）；修复逻辑不依赖具体哪些 IP 可用。
+
+> **NOT TESTED**：Certbot 真实签发/续期（需真实域名 DNS 指向本机 + 公网 80 验证，本环境无域名）；
+> 相关脚本逻辑（守卫、变量校验、acme location 生成、bootstrap 组合、deploy-hook 参数）已用桩测 +
+> 容器实服务验证。浏览器图形自动化验证未做（Agent 环境无图形浏览器）。
 
 ---
 
@@ -446,6 +489,8 @@ curl -sSI https://your.domain.com/about | grep -i location
 | [`deploy-github-pages-proxy.sh`](deploy-github-pages-proxy.sh) | 初始部署脚本（v1，static/off） |
 | [`test-github-pages-proxy.sh`](test-github-pages-proxy.sh) | 从本机验证脚本 |
 | [`tests/mock-upstream-test.sh`](tests/mock-upstream-test.sh) | 用本地 mock 上游验证 sub_filter 各 MIME + 3xx `proxy_redirect`（服务器上跑） |
+| [`tests/regression-test.sh`](tests/regression-test.sh) | 2026-12-26 修复的离线回归测试（桩 curl/certbot/nginx/systemctl；Git Bash 与 Linux bash 均可跑） |
+| [`tests/nginx-t-test.sh`](tests/nginx-t-test.sh) | 用 podman/docker 真 nginx 容器 `nginx -t` 校验五种生成形状（需容器运行时） |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | 初始部署记录（含回滚命令） |
 
 ---

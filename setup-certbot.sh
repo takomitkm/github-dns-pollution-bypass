@@ -2,11 +2,16 @@
 # setup-certbot.sh — 可选：用 Certbot + Let's Encrypt 为 DOMAIN 申请/续期证书（HTTP-01 webroot）
 #
 # 前置条件：
-#   .env 里 CLIENT_HTTPS_MODE=on、DOMAIN=<你的域名>、USE_CERTBOT=on
+#   .env 里 USE_CERTBOT=on、DOMAIN=<你的域名>
 #   DNS 已把 DOMAIN 解析到本机公网 IP；云安全组/防火墙放行 80
 #   已用 render-config.sh --write 生成含 acme-challenge location 的 nginx 配置
 #     （USE_CERTBOT=on 时 render-config 会在 80 server 块里加
 #      location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }）
+#
+#   首次签发（bootstrap）：允许 CLIENT_HTTPS_MODE=off —— 此时只上带 acme-challenge
+#   location 的 80 配置（不开 443，也就不要求证书存在），HTTP-01 验证走 80 端口。
+#   拿到证书后再置 CLIENT_HTTPS_MODE=on 重新 render-config --write，443 生效。
+#   续期/稳态：CLIENT_HTTPS_MODE=on 亦可，行为不变。
 #
 # 用法：
 #   bash setup-certbot.sh --install   安装 certbot（仅显式调用时安装，不会隐式装）
@@ -58,8 +63,13 @@ case "${1:-}" in
 esac
 
 [ -n "$DOMAIN" ] || die "DOMAIN 未配置（需在 .env 设置）"
-[ "$CLIENT_HTTPS_MODE" = on ] || die "CLIENT_HTTPS_MODE 不是 on，拒绝操作"
 [ "$USE_CERTBOT" = on ] || die "USE_CERTBOT 不是 on，拒绝操作"
+case "$CLIENT_HTTPS_MODE" in
+  on|off) ;;
+  *) die "CLIENT_HTTPS_MODE 必须是 on 或 off（got '$CLIENT_HTTPS_MODE'）";;
+esac
+# CLIENT_HTTPS_MODE=off 是合法的首次签发（bootstrap）状态：HTTP-01 只依赖 80 端口，
+# 不要求 443 已在跑。显式 opt-in 由上面的 USE_CERTBOT=on 把关，不再额外拒绝 off。
 # 用户自备证书时不要用 Certbot 覆盖
 if [ -n "${TLS_CERT_PATH:-}" ] && [ -n "${TLS_KEY_PATH:-}" ]; then
   die "已配置自定义 TLS_CERT_PATH/TLS_KEY_PATH（自备证书），不覆盖；如要用 Certbot 请清空这两项"
@@ -90,7 +100,11 @@ case "${1}" in
       --deploy-hook "systemctl reload nginx" \
       || die "certbot certonly 失败（检查 DNS 指向、80 端口可达、acme-challenge location 是否生效）"
     echo "证书位置: $CERTBOT_LIVE_DIR/$DOMAIN/fullchain.pem"
-    echo "下一步：在 .env 确认 TLS_CERT_PATH=$CERTBOT_LIVE_DIR/$DOMAIN/fullchain.pem / TLS_KEY_PATH=.../privkey.pem（留空时 render-config 会自动推导）并运行 render-config.sh --write"
+    if [ "$CLIENT_HTTPS_MODE" != on ]; then
+      echo "下一步（首次签发）：在 .env 置 CLIENT_HTTPS_MODE=on，再运行 render-config.sh --write 启用 443（证书路径留空即自动推导 Certbot live 目录）"
+    else
+      echo "下一步：确认 TLS_CERT_PATH/TLS_KEY_PATH 留空（render-config 自动推导 $CERTBOT_LIVE_DIR/$DOMAIN/fullchain.pem + privkey.pem），运行 render-config.sh --write"
+    fi
     ;;
   --status)
     command -v certbot >/dev/null 2>&1 || die "certbot 未安装"

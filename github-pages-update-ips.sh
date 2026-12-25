@@ -16,20 +16,41 @@
 #   - 日志记录时间、结果、失败原因（/var/log/github-pages-proxy/update.log）。
 #
 # 环境变量（有默认值，通常无需改）：
-#   SITE           目标 GitHub Pages 域名（默认 takomitkm.github.io）
+#   ENV_FILE       .env 路径（默认 .env；读取 UPSTREAM_HOST 作为验证目标站点）
+#   SITE           目标 GitHub Pages 域名。优先级：显式 SITE > .env 的 UPSTREAM_HOST
+#                  > 兜底默认 takomitkm.github.io。与 render-config 共用 UPSTREAM_HOST，
+#                  避免换站点后两套域名配置脱节。
 #   CONF           目标 nginx 配置文件（默认 /etc/nginx/conf.d/github-pages-proxy.conf）
 #   META_URL       GitHub /meta 端点（默认 https://api.github.com/meta）
 #   LOG_FILE       日志文件（默认 /var/log/github-pages-proxy/update.log）
 #   VALIDATE_HTTP  验证用的 HTTP 状态码判定（默认 200）
 set -uo pipefail
 
-SITE="${SITE:-takomitkm.github.io}"
+ENV_FILE="${ENV_FILE:-.env}"
 CONF="${CONF:-/etc/nginx/conf.d/github-pages-proxy.conf}"
 META_URL="${META_URL:-https://api.github.com/meta}"
 LOG_FILE="${LOG_FILE:-/var/log/github-pages-proxy/update.log}"
 VALIDATE_HTTP="${VALIDATE_HTTP:-200}"
 TIMEOUT_CONNECT="${TIMEOUT_CONNECT:-8}"
 TIMEOUT_TOTAL="${TIMEOUT_TOTAL:-15}"
+
+# 从 .env 读 UPSTREAM_HOST（逐行 KEY=VALUE，忽略注释/空行；与 render-config.sh 同规则）
+ENV_UPSTREAM_HOST=""
+if [ -f "$ENV_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%$'\r'}"
+    case "$line" in ''|'#'*) continue;; esac
+    key="${line%%=*}"; val="${line#*=}"
+    val="${val%\"}"; val="${val#\"}"
+    [ "$key" = UPSTREAM_HOST ] && ENV_UPSTREAM_HOST="$val"
+  done < "$ENV_FILE"
+fi
+SITE="${SITE:-${ENV_UPSTREAM_HOST:-takomitkm.github.io}}"
+
+# 安全临时目录：0700 + mktemp 随机名（root 运行时防 /tmp 可预测文件名/符号链接攻击）
+# 本脚本所有临时文件都放这里，trap 统一清理
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ghp-update-ips.XXXXXX") || { echo "错误: mktemp 失败" >&2; exit 1; }
+trap 'rm -rf "$WORK"' EXIT
 
 # 日志走 stderr，stdout 只留给结果（IP 列表），便于调用方解析
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE" >&2; }
@@ -78,12 +99,13 @@ print(" ".join(res))
 VALIDATE_REASON=""
 validate_ip() {
   local ip="$1"
-  local out code size ssl_ver doctype rc
+  local out code size ssl_ver doctype rc body
   VALIDATE_REASON=""
+  body=$(mktemp "$WORK/body.XXXXXX")
   # 抓完整响应，ssl_verify_result 0 = 证书链 + 主机名验证通过
   out=$(curl -sS --resolve "$SITE:443:$ip" \
         --connect-timeout "$TIMEOUT_CONNECT" -m "$TIMEOUT_TOTAL" \
-        -o /tmp/ghp-validate-body.$$ \
+        -o "$body" \
         -w "%{http_code}|%{size_download}|%{ssl_verify_result}" \
         "https://$SITE/" 2>&1)
   rc=$?
@@ -91,12 +113,12 @@ validate_ip() {
     # reason 只取第一行错误摘要（curl 错误详情/尾部 -w 输出不纳入）
     VALIDATE_REASON="$(printf '%s' "$out" | grep -iE 'curl: [0-9]+' | head -1)"
     [ -z "$VALIDATE_REASON" ] && VALIDATE_REASON="curl 失败($rc)"
-    rm -f /tmp/ghp-validate-body.$$
+    rm -f "$body"
     return 1
   fi
   IFS='|' read -r code size ssl_ver <<< "$out"
-  doctype=$(grep -ciE '<!doctype html|<html' /tmp/ghp-validate-body.$$ 2>/dev/null || true)
-  rm -f /tmp/ghp-validate-body.$$
+  doctype=$(grep -ciE '<!doctype html|<html' "$body" 2>/dev/null || true)
+  rm -f "$body"
   # 六步：1 TCP 443(implicit via curl success) 2 SNI 3 证书链 4 主机名(ssl_ver==0) 5 Host 请求 6 内容
   if [ "$ssl_ver" != "0" ]; then
     VALIDATE_REASON="TLS 证书验证失败(ssl_verify=$ssl_ver)"
@@ -162,14 +184,16 @@ write_config_ip() {
     return 1
   fi
   # nginx -t，失败回滚
-  if nginx -t >/tmp/ghp-nginx-t.$$ 2>&1; then
+  local nginxlog
+  nginxlog=$(mktemp "$WORK/nginx-t.XXXXXX")
+  if nginx -t >"$nginxlog" 2>&1; then
     log "nginx -t 通过"
-    rm -f /tmp/ghp-nginx-t.$$
+    rm -f "$nginxlog"
   else
     log "ERROR: nginx -t 失败，回滚 $bak"
     cp "$bak" "$CONF"
-    cat /tmp/ghp-nginx-t.$$
-    rm -f /tmp/ghp-nginx-t.$$
+    cat "$nginxlog"
+    rm -f "$nginxlog"
     return 1
   fi
   # reload
@@ -192,8 +216,11 @@ case "${1:-}" in
     echo "当前上游 IP: $(current_upstream)"
     ;;
   --check)
-    discover_and_validate
-    # stdout 只输出 IP 列表（供 render-config 解析）；提示走 stderr
+    # 失败必须非 0 退出（cron / 调用方据此判断）；stdout 只有 IP 列表，提示走 stderr
+    if ! discover_and_validate; then
+      echo "CHECK FAILED: 发现/验证未通过" >&2
+      exit 1
+    fi
     echo "" >&2
     echo "DRY-RUN: 以上 IP 通过验证（未写入配置）" >&2
     ;;
