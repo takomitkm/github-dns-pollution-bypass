@@ -213,6 +213,8 @@ atom.xml 上游含 27 处 `takomitkm.github.io`（26 个 `https://` URL + 1 处�
 
 ## 8. 本机端到端验证（Phase 7）— **BLOCKED：安全组未放行 80**
 
+> **更新（安全组放行后）：全链路已通过，见 8.3。**
+
 从 Agent 本机执行：
 ```
 curl -v http://139.9.101.203/
@@ -238,6 +240,32 @@ curl -v http://139.9.101.203/
 
 放行后从本机复测：`curl -v http://139.9.101.203/` 应返回 HTTP 200 和 GitHub Pages 首页。
 
+### 8.3 放行后最终端到端验证（2026-12-25，全链路通过）
+
+| 测试项目 | HTTP 状态 | 实际访问地址 | 是否经过代理 | 结果 |
+|---|---|---|---|---|
+| 首页 | 200 | `http://139.9.101.203/` | 是 | PASS |
+| 二级页面 `/about/` | 200 | `/about/` | 是 | PASS |
+| 二级页面 `/archives/` | 200 | `/archives/` | 是 | PASS |
+| 二级页面 `/live/` | 200 | `/live/` | 是 | PASS |
+| CSS | 200 | `/asset/css/style.css` | 是 | PASS |
+| JS main.js | 200 | `/asset/js/main.js` | 是 | PASS |
+| JS nomodule.js | 200 | `/asset/js/nomodule.js` | 是 | PASS |
+| 图片 PNG | 200 | `/asset/img/icon.small.png`、`author.medium.png` | 是 | PASS |
+| JSON | 200 | `/manifest.json` | 是 | PASS |
+| 不存在的路径 | 404 | `/nope-404-final` | 是（透传 404） | PASS |
+| 重定向 | 301 | `/about` → `Location: http://139.9.101.203/about/` | 是 | PASS |
+| 查询参数 | 200 | `/?q=test&page=2` | 是 | PASS |
+| atom.xml 改写 | 200 | 26 个 URL 改写为 `139.9.101.203`，残留 1 处正文文本 | 是 | PASS |
+
+**关键确认**：
+- `curl http://139.9.101.203/`（无端口号）→ **HTTP 200**，响应头 `Server: nginx`，正文 27488 字节，残留 `takomitkm.github.io` 0。
+- 301 重定向 `Location: http://139.9.101.203/about/`（**非** GitHub 域名）。
+- atom.xml 26 个 URL 全部改写，残留 1 处为文章正文仓库名文本（非链接，正确）。
+- 浏览器端可用 `http://139.9.101.203/` 直接访问全站。
+
+**最终结论：端到端部署完成，公网访问 `http://139.9.101.203/` 可用（无端口号）。**
+
 ## 9. 原有服务影响检查
 
 | 服务 | 部署前 | 部署后 | 影响 |
@@ -261,7 +289,7 @@ curl -v http://139.9.101.203/
 
 ## 11. 已知限制和未解决问题
 
-1. **【阻塞】公网 80 被华为云安全组拦截** — 唯一未完成项，需用户在控制台放行（见 8.2）。放行前公网访问不可用，服务器内一切正常。
+1. **【已解决】公网 80 安全组拦截** — 用户在华为云控制台放行 80 后，`http://139.9.101.203/` 全链路验证通过（见 8.3）。
 2. **字体走第三方 CDN**（cn-font.claude-code-best.win、cdn.jsdelivr.net）— 这些域名未改写，国内访问字体依赖这些 CDN 的可用性。这是原站设计，未改动。
 3. **atom.xml 残留 1 处 `takomitkm.github.io`** — 是文章正文文本（仓库名），非链接，正确保留。
 4. **SVG / 文件下载** — 站点当前无 SVG 引用与下载链接，NOT TESTED。
