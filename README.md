@@ -71,12 +71,13 @@ GitHub Pages (<UPSTREAM_HOST>)
 |---|---|---|
 | `CLIENT_HTTPS_MODE` | `off` | `off` = 原 HTTP + IP 行为；`on` = 增加 443 HTTPS 入口（需 `DOMAIN` + 证书） |
 | `DOMAIN` | 空 | 仅 `on` 时用：你的域名（HTTPS 入口、证书主机名） |
-| `TLS_CERT_PATH` | 空 | 自备证书 fullchain 路径（与 `TLS_KEY_PATH` 成对；填了就不会用 Certbot） |
+| `TLS_CERT_PATH` | 空 | 自备证书 fullchain 路径（与 `TLS_KEY_PATH` 成对；**任一非空 `setup-certbot` 即拒绝**——双配=自备证书不覆盖，单配=配置不完整报错） |
 | `TLS_KEY_PATH` | 空 | 自备私钥路径 |
 | `HTTP_TO_HTTPS_REDIRECT` | `off` | `on` = 对 `DOMAIN` 的 HTTP 请求 301 到 https；**公网 IP 的 Host 不跳转**（仍走代理） |
 | `USE_CERTBOT` | `off` | `on` = 用 Certbot + Let's Encrypt（需 `DOMAIN`；`CLIENT_HTTPS_MODE=off` 为首次签发 bootstrap，见下） |
 | `CERTBOT_EMAIL` | 空 | Certbot 账户邮箱（可选） |
 | `CERTBOT_LIVE_DIR` | `/etc/letsencrypt/live` | Certbot 证书目录（推导 `<dir>/<DOMAIN>/fullchain.pem`） |
+| `CERTBOT_WEBROOT` | `/var/www/certbot` | HTTP-01 webroot。**单一配置源**：`render-config` 的 acme location `root` 与 `setup-certbot` 的 `certbot -w` 都读这一项，两侧不可能不一致。必须绝对路径、无空白 |
 
 **变量联动约束**：
 - `UPSTREAM_IP_MODE=auto` 时不使用 `UPSTREAM_IP`（由 `/meta` 发现）；
@@ -93,7 +94,12 @@ GitHub Pages (<UPSTREAM_HOST>)
 - `REWRITE_TARGET` 留空时自动联动（HTTPS 开启 → `https://DOMAIN`；否则 `http://SERVER_NAME`）。
 - `sub_filter` 三条规则顺序敏感：先 `https://` / `http://`，最后 `//`。
 - **`USE_CERTBOT=on` 时 `render-config` 会在 80 的 server 块里加入**
-  `location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }`（HTTP-01 验证用）。
+  `location ^~ /.well-known/acme-challenge/ { root $CERTBOT_WEBROOT; }`（HTTP-01 验证用）。
+  这个 `root` 与 `setup-certbot.sh --issue` 传给 certbot 的 `-w` **读同一个 `CERTBOT_WEBROOT`**，
+  不存在「Certbot 写入目录 ≠ Nginx 提供目录」的错配。
+- **自备证书守卫（`setup-certbot.sh`，第三轮收紧）**：`TLS_CERT_PATH`/`TLS_KEY_PATH`
+  **分别判断**——两个都填=自备证书，拒绝覆盖；只填一个=证书配置不完整，拒绝并点名缺哪半；
+  两个都空=允许 Certbot。`bootstrap`（`CLIENT_HTTPS_MODE=off`）与稳态（`on`）行为一致。
 
 ---
 
@@ -281,7 +287,8 @@ HTTP_TO_HTTPS_REDIRECT=off     # 可选；on = HTTP 的 DOMAIN 请求 301 到 ht
 ### 自签或第三方证书
 
 - 自备证书（自签 / 商业 / 其他 ACME 客户端）直接把 `TLS_CERT_PATH` / `TLS_KEY_PATH` 指过去即可；
-  设置这两项后 `setup-certbot.sh` 会拒绝操作（**不覆盖你的证书**）。
+  这两项**任一非空** `setup-certbot.sh` 都会拒绝操作（两个都填=不覆盖你的自备证书；
+  只填一个=证书配置不完整，报错并点名缺哪半）。
 - 自签证书浏览器会告警（除非手动导入信任）；仅适合测试或内网。
 - 证书过期时：nginx 仍会加载并继续服务（它不校验自身证书过期），但客户端会收到
   `certificate has expired`（实测）。请用 Certbot 或监控及时续期。
@@ -333,6 +340,15 @@ sudo bash setup-certbot.sh --status
 - `--issue` 带 `--deploy-hook "systemctl reload nginx"`：**续期成功后自动 reload nginx**。
 - `--keep-until-expiring`：已有有效证书不会被重复签发/覆盖。
 - **续期失败不破坏现有 HTTPS**：certbot 续期失败会保留旧证书文件，nginx 继续用旧证书服务。
+
+**webroot 与权限（第三轮修复）**：
+- webroot 由 `.env` 的 `CERTBOT_WEBROOT` 配置（默认 `/var/www/certbot`）。`render-config`
+  写进 nginx 的 `root` 与 `setup-certbot` 传给 certbot 的 `-w` 是**同一个值**，
+  自定义时也不会出现「写入目录 ≠ 提供目录」导致 HTTP-01 静默 404。
+- `setup-certbot.sh --issue` **绝不 `chmod -R`**：只补建缺失的 `<webroot>/.well-known/acme-challenge`
+  链目录、且只对本脚本新建的目录设 755。webroot 内你已有的文件/目录权限一律不动；
+  若链上已有目录不允许 nginx worker 读取（others 无 r-x），脚本拒绝并提示人工处理，
+  不会擅自放开你的目录权限。
 
 ---
 
@@ -508,6 +524,17 @@ revert-check：audit 套件对修复前 HEAD 跑出 19 条**断言红**；突变
 
 证据链：F4/F3 新用例对 `140c5fb`（修复前）**先红**（大小写 got=0、前导零 got=0），修复后 audit **73/73**、regression **73/73**（Git Bash + WSL）、nginx-t **21/21**（podman VM）；`static/off` 基线输出仍与最初版本逐字节一致。
 
+### 第三轮针对性修复（任务书 2026-12-26，基线 de180b91）
+
+| 问题 | 修复 | 验证 |
+|---|---|---|
+| **P1** `setup-certbot.sh` 对 webroot 做 `chmod -R 755`（递归改动用户已有文件/目录权限） | 移除递归 chmod；只补建缺失的 `<webroot>/.well-known/acme-challenge` 链目录，且只对**本脚本新建**的目录设 755；已有目录仅校验 others r-x 可穿越（nginx worker 读得到 token），不满足则拒绝 + 人工提示（如 `chmod a+rX`），绝不自动放开 | 回归 T9：预置 700 目录/640/600 文件跑 `--issue`，逐项断言权限不变、chmod 调用非递归且目标全在 allow-list；整棵已有树 mode 快照对拍；不可穿越链目录拒绝且不自动 chmod（Linux/WSL 全量断言，Git Bash 权限位为 no-op 时 SKIP） |
+| **P2** `WEBROOT` 只走裸环境变量，`render-config` 的 acme `root` 硬编码 `/var/www/certbot` —— 自定义时 certbot 写入目录 ≠ nginx 提供目录，HTTP-01 静默 404 | 改为**单一配置源**：新 `.env` 键 `CERTBOT_WEBROOT`（默认值不变），`render-config` 写 `root`、`setup-certbot` 传 `-w` 都读它；移除裸 `WEBROOT=` 环境变量旁路；新增校验（绝对路径、无空白、无单引号，进 nginx root 指令前拦截） | 回归 T10：自定义 webroot 时断言生成配置 `root` == certbot 实收 `-w` == 配置值；默认值不填时产物逐字节不变；裸 `WEBROOT=` env 被忽略 |
+| **P2** 自备证书守卫只拦「双配」——只填一半时 certbot 照跑，而 `render-config` 会拒绝该配置，签发后仍无法启用 HTTPS | 守卫拆三分支：双配→拒绝覆盖自备证书；单配→报「TLS 证书配置不完整」点名缺哪半并拒绝；皆空→放行 | 回归 T11：bootstrap(off)/稳态(on) × both/cert-only/key-only 六种组合逐个断言拒绝消息；皆空放行 |
+| **P2** `test-github-pages-proxy.sh` 用固定 `/tmp/ghp-test-home.html`：可预测文件名、curl 失败时读**上次**旧结果假绿、残留不清理 | 改 `mktemp -d` 唯一目录 + `trap EXIT` 清理；curl 失败记 FAIL 并以非 0 退出，绝不读取旧文件；`PUB_IP` 可环境变量覆盖 | 回归 T12：预置哨兵旧文件跑失败路径 → 断言不出现残留检查段、非 0 退出、无临时残留；成功路径 exit 0 + 临时目录清零 |
+
+验证（本轮）：`bash -n` 全部脚本 OK；audit **73/73**；regression **116/116**（旧 73 条保持绿 + 新增 43 条；Git Bash 下 2 条 POSIX 权限位断言按 `OSTYPE` 显式 SKIP、Linux 原生文件系统下全量执行，WSL Ubuntu 为 **122/122**）；nginx-t **24/24**（podman 真 nginx 1.30.9：原 7 形状 + 新增 certbot 自定义 webroot 形状，root 联动断言）。默认 static/off 与 bootstrap 产物对 `de180b91` **逐字节一致**（diff 为空）；`proxy_ssl_verify on` 全形状保持；无新第三方依赖（只增 `.env` 键与文档）。修复后的 `test-github-pages-proxy.sh` 对**线上 139.9.101.203 实跑**通过（首页 200/残留 0/二级页与资源全 200/404/301 Location 改写正确/exit 0/无临时残留）。**先红证据**：新用例对修复前三脚本运行，**24 条断言红**（T9 递归 chmod/默认值/绝对路径，T10 root≠-w，T11 全部单配形状放行，T12 固定名/mktemp/trap/失败读取/退出码），修复后全绿。
+
 ---
 
 ## 文件
@@ -517,7 +544,7 @@ revert-check：audit 套件对修复前 HEAD 跑出 19 条**断言红**；突变
 | [`.env.example`](.env.example) | **完整配置示例**（所有变量 + 默认值/说明） |
 | [`render-config.sh`](render-config.sh) | 配置生成器：读 `.env` → 校验 → 生成 → 备份 → `nginx -t` → 回滚保护 → reload |
 | [`github-pages-update-ips.sh`](github-pages-update-ips.sh) | 上游 IP 自动发现 + 验证 + 更新（`--check` / `--apply` / `--validate-ip` / `--current` / `--validate-once`） |
-| [`setup-certbot.sh`](setup-certbot.sh) | 可选 Certbot 集成（`--install` / `--issue` / `--status`；不覆盖自备证书） |
+| [`setup-certbot.sh`](setup-certbot.sh) | 可选 Certbot 集成（`--install` / `--issue` / `--status`；自备证书/半配置拒绝；webroot 走 `CERTBOT_WEBROOT`，无递归 chmod） |
 | [`github-pages-proxy.conf`](github-pages-proxy.conf) | 本次部署实例（static/off，已填好变量） |
 | [`github-pages-proxy.conf.template`](github-pages-proxy.conf.template) | 旧的手动模板（占位符，仅基础变量） |
 | [`deploy-github-pages-proxy.sh`](deploy-github-pages-proxy.sh) | 初始部署脚本（v1，static/off） |
@@ -525,7 +552,7 @@ revert-check：audit 套件对修复前 HEAD 跑出 19 条**断言红**；突变
 | [`tests/mock-upstream-test.sh`](tests/mock-upstream-test.sh) | 用本地 mock 上游验证 sub_filter 各 MIME + 3xx `proxy_redirect`（服务器上跑） |
 | [`tests/regression-test.sh`](tests/regression-test.sh) | 2026-12-26 修复的离线回归测试（桩 curl/certbot/nginx/systemctl；Git Bash 与 Linux bash 均可跑） |
 | [`tests/audit-test.sh`](tests/audit-test.sh) | 全仓审计第二轮的缺口测试（.env 解析边角、校验矩阵、守卫、--write 失败路径、静态产物一致性；离线） |
-| [`tests/nginx-t-test.sh`](tests/nginx-t-test.sh) | 用 podman/docker 真 nginx 容器 `nginx -t` 校验五种生成形状（需容器运行时） |
+| [`tests/nginx-t-test.sh`](tests/nginx-t-test.sh) | 用 podman/docker 真 nginx 容器 `nginx -t` 校验八种生成形状（static/https/https+certbot+redirect/bootstrap/auto/custom-webroot/underscore/wildcard；需容器运行时） |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | 初始部署记录（含回滚命令） |
 
 ---

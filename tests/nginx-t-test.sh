@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # tests/nginx-t-test.sh — 用真实 nginx（podman/docker 容器）校验 render-config 生成的各形状配置
 #
-# 覆盖形状：static/off（默认）、https+自签证书、https+certbot+redirect、
-#           certbot bootstrap（off+acme location）、auto upstream（桩网络产出）。
+# 覆盖形状（8 种）：static/off（默认）、https+自签证书、https+certbot+redirect、
+#           certbot bootstrap（off+acme location）、auto upstream（桩网络产出）、
+#           certbot 自定义 CERTBOT_WEBROOT、underscore/通配 server_name + redirect（审计放行形状）。
 # 每个片段包进最小完整 nginx.conf 后跑容器内 `nginx -t`，并断言无 "duplicate MIME type" 告警。
 #
 # 用法（Linux/WSL/Git Bash + 可用容器运行时）：bash tests/nginx-t-test.sh
@@ -158,13 +159,27 @@ TLS_CERT_PATH=$WORK/fullchain.pem
 TLS_KEY_PATH=$WORK/privkey.pem
 HTTP_TO_HTTPS_REDIRECT=on
 EOF
+# 第三轮新增：自定义 CERTBOT_WEBROOT（render root 必须 == 该值，非硬编码 /var/www/certbot）
+mkdir -p "$WORK/custom-www"
+cat > "$WORK/e-customwr.env" <<EOF
+SERVER_NAME=203.0.113.10
+UPSTREAM_HOST=takomitkm.github.io
+UPSTREAM_IP_MODE=static
+UPSTREAM_IP=185.199.111.153
+CLIENT_HTTPS_MODE=off
+DOMAIN=ghp-test.example.org
+USE_CERTBOT=on
+CERTBOT_LIVE_DIR=$WORK
+CERTBOT_WEBROOT=$WORK/custom-www
+EOF
 
-echo "=== 真 nginx -t：五种生成形状 ==="
+echo "=== 真 nginx -t：六种 certbot/static/https/auto 形状 ==="
 gen static "$WORK/e-static.env"
 gen https  "$WORK/e-https.env"
 gen https+certbot+redirect "$WORK/e-redir.env"
 gen certbot-bootstrap "$WORK/e-boot.env"
 gen auto-upstream "$WORK/e-auto.env"
+gen custom-webroot "$WORK/e-customwr.env"
 echo "=== 审计放行形状（_ / 通配 + redirect）==="
 gen underscore-redirect "$WORK/e-underscore.env"
 gen wildcard-redirect "$WORK/e-wild.env"
@@ -182,10 +197,16 @@ grep -q 'listen 443' "$WORK/certbot-bootstrap.conf" && bad "bootstrap 无 443" |
 grep -q 'return 301' "$WORK/https+certbot+redirect.conf" && grep -q 'acme-challenge' "$WORK/https+certbot+redirect.conf" \
   && ok "redirect 形状含 301+acme" || bad "redirect 形状"
 grep -q 'upstream ghpages {' "$WORK/auto-upstream.conf" && ok "auto 形状含 upstream 块" || bad "auto 形状"
+# 自定义 webroot：nginx root 必须等于 CERTBOT_WEBROOT（真 nginx -t 已在上一步验证该配置合法）
+if grep -q "root $WORK/custom-www; }" "$WORK/custom-webroot.conf" && ! grep -q 'root /var/www/certbot' "$WORK/custom-webroot.conf"; then
+  ok "custom-webroot 形状 root == CERTBOT_WEBROOT（无硬编码残留）"
+else
+  bad "custom-webroot root 未联动" "$(grep -o 'root [^;]*;' "$WORK/custom-webroot.conf" | head -1)"
+fi
 n=$(grep -c 'proxy_ssl_verify on;' "$WORK/static.conf")
 [ "$n" -ge 1 ] && ok "上游 TLS 验证保持（static=$n 处）" || bad "proxy_ssl_verify"
-grep -l 'proxy_ssl_verify off' "$WORK"/static.conf "$WORK"/https.conf "$WORK"/https+certbot+redirect.conf "$WORK"/certbot-bootstrap.conf "$WORK"/auto-upstream.conf >/dev/null 2>&1 \
-  && bad "出现 verify off" || ok "无 proxy_ssl_verify off"
+grep -l 'proxy_ssl_verify off' "$WORK"/static.conf "$WORK"/https.conf "$WORK"/https+certbot+redirect.conf "$WORK"/certbot-bootstrap.conf "$WORK"/auto-upstream.conf "$WORK"/custom-webroot.conf "$WORK"/underscore-redirect.conf "$WORK"/wildcard-redirect.conf >/dev/null 2>&1 \
+  && bad "出现 verify off" || ok "无 proxy_ssl_verify off（全 8 形状）"
 
 echo ""
 echo "===== NGINX-T RESULT: PASS=$PASS FAIL=$FAIL ====="

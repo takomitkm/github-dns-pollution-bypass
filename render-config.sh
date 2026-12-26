@@ -11,7 +11,7 @@
 #   UPSTREAM_IP_MODE(static|auto), UPSTREAM_IP
 #   CLIENT_HTTPS_MODE(off|on), DOMAIN, TLS_CERT_PATH, TLS_KEY_PATH
 #   HTTP_TO_HTTPS_REDIRECT(off|on), USE_CERTBOT(off|on), CERTBOT_LIVE_DIR
-#   REWRITE_TARGET, REWRITE_TARGET_HOST
+#   CERTBOT_WEBROOT, REWRITE_TARGET, REWRITE_TARGET_HOST
 #
 # 默认值（旧部署不填 = static + off，行为与既有完全一致）：
 set -uo pipefail
@@ -30,6 +30,7 @@ D_TLS_KEY_PATH=""
 D_HTTP_TO_HTTPS_REDIRECT=off
 D_USE_CERTBOT=off
 D_CERTBOT_LIVE_DIR=/etc/letsencrypt/live
+D_CERTBOT_WEBROOT=/var/www/certbot
 
 CONF_PATH="${CONF_PATH:-/etc/nginx/conf.d/github-pages-proxy.conf}"
 ENV_FILE="${ENV_FILE:-.env}"
@@ -57,6 +58,7 @@ if [ -f "$ENV_FILE" ]; then
       HTTP_TO_HTTPS_REDIRECT) HTTP_TO_HTTPS_REDIRECT="$val";;
       USE_CERTBOT) USE_CERTBOT="$val";;
       CERTBOT_LIVE_DIR) CERTBOT_LIVE_DIR="$val";;
+      CERTBOT_WEBROOT) CERTBOT_WEBROOT="$val";;
       REWRITE_TARGET) REWRITE_TARGET="$val";;
       REWRITE_TARGET_HOST) REWRITE_TARGET_HOST="$val";;
     esac
@@ -77,6 +79,7 @@ TLS_KEY_PATH="${TLS_KEY_PATH:-$D_TLS_KEY_PATH}"
 HTTP_TO_HTTPS_REDIRECT="${HTTP_TO_HTTPS_REDIRECT:-$D_HTTP_TO_HTTPS_REDIRECT}"
 USE_CERTBOT="${USE_CERTBOT:-$D_USE_CERTBOT}"
 CERTBOT_LIVE_DIR="${CERTBOT_LIVE_DIR:-$D_CERTBOT_LIVE_DIR}"
+CERTBOT_WEBROOT="${CERTBOT_WEBROOT:-$D_CERTBOT_WEBROOT}"
 # REWRITE_TARGET/REWRITE_TARGET_HOST 无固定默认（按 CLIENT_HTTPS_MODE/DOMAIN 推导），
 # 但需先初始化避免 set -u 下 unbound
 REWRITE_TARGET="${REWRITE_TARGET:-}"
@@ -166,6 +169,13 @@ if [ "$USE_CERTBOT" = on ]; then
   # 拿到证书后再置 CLIENT_HTTPS_MODE=on 重新 render（此时证书存在性校验生效）。
   # 安全校验不放松：CLIENT_HTTPS_MODE=on 时证书必须存在（上面的分支已拦截）。
   [ -n "$DOMAIN" ] || fail "USE_CERTBOT=on 需要 DOMAIN"
+  # CERTBOT_WEBROOT 是 acme location 的 root 值，同时被 setup-certbot.sh 读作
+  # certbot -w 参数（单一配置源，保证「Certbot 写入目录 == Nginx 提供目录」）。
+  # 它进 nginx root 指令（不加引号），必须绝对路径、无空白、无单引号。
+  case "$CERTBOT_WEBROOT" in
+    /*) ;;
+    *) fail "CERTBOT_WEBROOT 必须是绝对路径（nginx root 指令；got '$CERTBOT_WEBROOT'）";;
+  esac
 fi
 
 # ── 改写目标推导（联动）──
@@ -189,7 +199,7 @@ fi
 #   - 空白会拼出畸形 URL 或破坏指令解析（如 SERVER_NAME 多主机名 + off 模式
 #     推导出 REWRITE_TARGET="http://ip domain"，sub_filter 悄悄改写出带空格的坏 URL）。
 # SERVER_NAME 允许多主机名（空格分隔是 nginx 合法语法），由 REWRITE_TARGET 守卫兜底。
-for _kv in UPSTREAM_HOST DOMAIN REWRITE_TARGET REWRITE_TARGET_HOST CA_BUNDLE TLS_CERT_PATH TLS_KEY_PATH; do
+for _kv in UPSTREAM_HOST DOMAIN REWRITE_TARGET REWRITE_TARGET_HOST CA_BUNDLE TLS_CERT_PATH TLS_KEY_PATH CERTBOT_WEBROOT; do
   case "${!_kv}" in
     *"'"*)  fail "$_kv 不能含单引号（会破坏生成的 nginx 配置）：'${!_kv}'";;
   esac
@@ -200,7 +210,7 @@ esac
 case "$REWRITE_TARGET_HOST" in
   *[[:space:]]*) fail "REWRITE_TARGET_HOST 不能含空白（当前推导值 '$REWRITE_TARGET_HOST'）";;
 esac
-for _kv in CA_BUNDLE TLS_CERT_PATH TLS_KEY_PATH; do
+for _kv in CA_BUNDLE TLS_CERT_PATH TLS_KEY_PATH CERTBOT_WEBROOT; do
   case "${!_kv}" in
     *[[:space:]]*) fail "$_kv 含空白（生成配置未对其加引号，nginx 指令会被拆开）：请改用无空白路径";;
   esac
@@ -246,9 +256,13 @@ generate() {
   fi
 
   # 收集各块（build_* 依赖 PROXY_PASS_LINE / LISTEN_PORT / ACME_LOCATION / ... 全局变量）
+  # ACME root 用 CERTBOT_WEBROOT（与 setup-certbot.sh 的 -w 同一 .env 键）——
+  # 之前硬编码 /var/www/certbot 时，若用户改了 certbot webroot，Certbot 写入目录
+  # 与 Nginx 提供目录不一致，HTTP-01 静默 404。默认值同为 /var/www/certbot，
+  # 未自定义时产物逐字节不变。
   ACME_LOCATION=""
   if [ "$USE_CERTBOT" = on ]; then
-    ACME_LOCATION='        location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }'
+    ACME_LOCATION="        location ^~ /.well-known/acme-challenge/ { root $CERTBOT_WEBROOT; }"
   fi
   local http80_block https443_block
   http80_block=$(build_http80)
