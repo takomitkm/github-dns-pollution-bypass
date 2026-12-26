@@ -4,7 +4,9 @@
 #   P2-1 --check 失败退出码 / P2-2 mktemp 安全临时文件 / P2-3 SERVER_NAME×DOMAIN 冲突校验
 #   第三轮任务书（2026-12-26 晚）：T9 Certbot webroot 权限（禁 chmod -R）
 #   / T10 CERTBOT_WEBROOT 单一配置源（render root == certbot -w）
-#   / T11 自备证书守卫三分支 / T12 e2e 验证脚本临时文件（配合 tests/e2e-script-test.sh）
+#   / T11 自备证书守卫三分支 / T12 e2e 验证脚本临时文件
+#   第四轮任务书（2026-12-26）：T13 webroot 祖先链可穿越 + 路径形状守卫
+#     （符号链接 / . / .. / glob / 根目录 / mkdir -p 半建） / T14 e2e 严格 HTTP 断言矩阵
 #
 # 全部离线可跑：curl / certbot / nginx / systemctl 用 PATH stub 复放，
 # Git Bash 与 Linux bash 均可。真实 nginx -t 验证见 tests/nginx-t-test.sh。
@@ -19,6 +21,10 @@ CERTBOT_SH="$ROOT/setup-certbot.sh"
 
 TMPDIR="${TMPDIR:-/tmp}"; export TMPDIR
 WORK=$(mktemp -d "$TMPDIR/ghp-regress.XXXXXX") || exit 1
+# 第四轮：$WORK 是 mktemp 的 700。webroot 检查升级为「从 / 到 challenge 全链可穿越」
+# 后，挂在 $WORK 下的所有 webroot 会因 $WORK 本身不可穿越被拒——那是 harness
+# 假设错误而非产品缺陷。夹具自我修正（本套件拥有 $WORK，开 others 穿越位）：
+chmod 755 "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 BIN="$WORK/bin"; mkdir -p "$BIN"
 STUB_LOG="$WORK/stub-calls.log"; : > "$STUB_LOG"
@@ -473,7 +479,7 @@ if [ "$POSIXMODE" = 1 ]; then
   : > "$STUB_LOG"
   rc=$(PATH="$BIN9:$PATH" ENV_FILE="$WORK/.env.hidden" bash "$CERTBOT_SH" --issue >/dev/null 2>"$WORK/err.txt"; echo $?)
   assert_exit "webroot others 不可穿越 → 拒绝" 1 "$rc"
-  assert_msg "拒绝消息点名 worker 读取 + 人工提示" "$WORK/err.txt" "a+rX"
+  assert_msg "拒绝消息点名 worker 穿越 + 人工提示" "$WORK/err.txt" "chmod a+x"
   grep -E "^CHMOD [0-9]+ $HD\b" "$STUB_LOG" >/dev/null && bad "不得自动放开已存在目录" || ok "已存在目录未被自动 chmod"
 else
   echo "  SKIP: 不可穿越 webroot 拒绝断言（需 POSIX 权限位）"
@@ -553,19 +559,51 @@ fi
 grep -qF 'mktemp' "$E2E" && ok "e2e 脚本用 mktemp 唯一临时文件" || bad "mktemp 缺失"
 grep -qE "trap 'rm -rf" "$E2E" && ok "e2e 脚本 trap EXIT 清理" || bad "trap 缺失"
 BIN12="$WORK/bin12"; mkdir -p "$BIN12"
+# 共享「好路径」桩（T12/T14 同一份，防夹具漂移）：默认按部署期望应答
+#   / → 200+干净正文（STUB_E2E_BODY 可覆盖）；/nope-404 → 404；/about → 301+Location 代理域
+#   STUB_E2E_MODE 逐项制造异常（第四轮 T14 使用）；STUB_E2E_FAIL=1 模拟连接失败。
 cat > "$BIN12/curl" <<'STUB12'
 #!/usr/bin/env bash
-prev=""; out=""; fmt=""
+[ "${STUB_E2E_FAIL:-0}" = 1 ] && { echo "curl: (7) Failed to connect (stub)" >&2; exit 7; }
+url=""; out=""; prev=""; head=0; fmt=""
 for a in "$@"; do
   [ "$prev" = "-o" ] && out="$a"
   [ "$prev" = "-w" ] && fmt="$a"
+  case "$a" in
+    -I|-sSI) head=1;;   # 产品用打包形态 -sSI；两个形状都认（-sSI 里没有子串 "-I"）
+    http://*) url="$a";;
+  esac
   prev="$a"
 done
-[ "${STUB_E2E_FAIL:-0}" = 1 ] && { echo "curl: (7) Failed to connect (stub)" >&2; exit 7; }
-if [ -n "$out" ] && [ "$out" != /dev/null ]; then printf '%s' "${STUB_E2E_BODY:-stub}" > "$out"; fi
+p="${url#http://}"; host="${p%%/*}"; p="/${p#*/}"; [ "$p" = "/" ] || true
+code=200; body="${STUB_E2E_BODY:-stub-ok-clean}"; loc=""
+case "$p" in
+  /nope-404) code=404;;
+  /about)    code=301; loc="http://$host/about/";;
+esac
+case "${STUB_E2E_MODE:-good}" in
+  good)     :;;
+  home404)  [ "$p" = "/" ] && code=404;;
+  home500)  [ "$p" = "/" ] && code=500;;
+  homeempty)[ "$p" = "/" ] && body="";;
+  resid)    [ "$p" = "/" ] && body="ok takomitkm.github.io bad";;
+  sub404)   [ "$p" = "/archives/" ] && code=404;;
+  asset502) [ "$p" = "/asset/js/main.js" ] && code=502;;
+  not404)   [ "$p" = "/nope-404" ] && code=200;;
+  redir200) [ "$p" = "/about" ] && { code=200; loc=""; };;
+  badloc)   [ "$p" = "/about" ] && loc="https://takomitkm.github.io/about/";;
+  noloc)    [ "$p" = "/about" ] && loc="";;
+esac
+if [ "$head" = 1 ]; then
+  printf 'HTTP/1.1 %s X\r\n' "$code"
+  [ -n "$loc" ] && printf 'location: %s\r\n' "$loc"
+  printf '\r\n'
+  exit 0
+fi
+[ -n "$out" ] && [ "$out" != /dev/null ] && printf '%s' "$body" > "$out"
 r="$fmt"
-r="${r//\%{http_code\}/200}"; r="${r//\%{size_download\}/42}"
-r="${r//\%{time_total\}/0.50}"; r="${r//\%{content_type\}/text/html}"
+r="${r//\%{http_code\}/$code}"; r="${r//\%{size_download\}/${#body}}"
+r="${r//\%{time_total\}/0.10}"; r="${r//\%{content_type\}/text/html}"
 printf '%s' "$r"
 STUB12
 chmod +x "$BIN12/curl"
@@ -585,13 +623,144 @@ else
 fi
 after=$(find "$TMPDIR" -maxdepth 1 \( -name 'ghp-e2e.*' -o -name 'ghp-test-*' \) 2>/dev/null | wc -l)
 [ "$before" = "$after" ] && ok "失败路径无临时文件残留" || bad "临时残留（失败路径）" "新增 $((after-before))"
-rc=$(PATH="$BIN12:$PATH" PUB_IP=192.0.2.77 STUB_E2E_BODY='x takomitkm.github.io y' bash "$E2E" >"$WORK/e2e.ok.out" 2>&1; echo $?)
-assert_exit "stub 成功路径 exit 0" 0 "$rc"
-assert_has "成功路径打印 HTTP 200" "$WORK/e2e.ok.out" "HTTP 200"
+rc=$(PATH="$BIN12:$PATH" PUB_IP=192.0.2.77 STUB_E2E_MODE=resid bash "$E2E" >"$WORK/e2e.resid.out" 2>&1; echo $?)
+# 第四轮契约收紧：正文残留从"只报告"改为"断言失败"。旧（第三轮）期望 rc=0 是宽松
+# 契约，T14 已把 resid 钉成非 0——这里保留运行成功性（输出含计数）不再断言 rc。
+assert_has "正文残留被点名" "$WORK/e2e.resid.out" "takomitkm.github.io"
+rc=$(PATH="$BIN12:$PATH" PUB_IP=192.0.2.77 bash "$E2E" >"$WORK/e2e.ok.out" 2>&1; echo $?)
+assert_exit "stub 全好路径 exit 0" 0 "$rc"
+assert_has "成功路径首页 200 断言过" "$WORK/e2e.ok.out" "PASS: 首页 HTTP 状态 (200)"
+assert_has "成功路径播报 301 断言过" "$WORK/e2e.ok.out" "PASS: /about 重定向状态 (301)"
+assert_has "成功路径残留 0 断言过" "$WORK/e2e.ok.out" "PASS: 首页正文 takomitkm.github.io 残留数 (0)"
 after=$(find "$TMPDIR" -maxdepth 1 \( -name 'ghp-e2e.*' -o -name 'ghp-test-*' \) 2>/dev/null | wc -l)
 [ "$before" = "$after" ] && ok "成功路径无临时文件残留（trap）" || bad "临时残留（成功路径）" "新增 $((after-before))"
 [ "$sentinel_planted" = 1 ] && rm -f "$sentinel"
 [ -e "$sentinel" ] && bad "哨兵回收失败" || ok "哨兵文件已回收（本用例自建的才删）"
+
+echo "=== T13 第四轮：webroot 全祖先链可穿越 + 路径形状守卫 ==="
+shape_env() { # shape_env <webroot值> → $WORK/.env.shape（基于 T9 的 .env.wr9）
+  sed "s@^CERTBOT_WEBROOT=.*@CERTBOT_WEBROOT=$1@" "$WORK/.env.wr9" > "$WORK/.env.shape"
+}
+run_issue() { # run_issue <env文件> → echo rc（stderr 落 $WORK/err.txt；chmod 桩在 PATH）
+  PATH="$BIN9:$PATH" ENV_FILE="$1" bash "$CERTBOT_SH" --issue >/dev/null 2>"$WORK/err.txt"; echo $?
+}
+# 形状拒绝（纯字符串守卫，跨平台可断言；修复前一律放行 → 红）
+shape_case() { # <webroot> <消息子串> <用例名>
+  shape_env "$1"
+  local rc; rc=$(run_issue "$WORK/.env.shape")
+  assert_exit "形状「$3」→ 拒绝" 1 "$rc"
+  assert_msg "形状「$3」消息点名" "$WORK/err.txt" "$2"
+}
+shape_case "/" "根目录" "根目录"
+shape_case "$WORK//wr" "重复斜杠" "双斜杠 //"
+shape_case "$WORK/./wr" "点段" "含 . 段"
+shape_case "$WORK/sub/../wr" "点段" "含 .. 段"
+shape_case "$WORK/sp ace" "空白" "含空白"
+# 结尾斜杠是明确无歧义的形状（第三轮已规范化处理）——拒绝它就是假阳性守卫，
+# 断言**接受**且归一化后 -w 等于无尾斜杠值（双侧成对，教训 #32/#35）
+shape_env "$WR9/"
+: > "$STUB_LOG"
+rc=$(run_issue "$WORK/.env.shape")
+assert_exit "结尾单斜杠 → 归一化接受（不是假阳性拒绝对象）" 0 "$rc"
+w_tail=$(w_in "$STUB_LOG")
+[ "$w_tail" = "$WR9" ] && ok "结尾斜杠已规范化（-w=$WR9）" || bad "结尾斜杠未规范化" "-w='$w_tail'"
+# 守卫作用域：--status 只读、不依赖 webroot，坏形状不得拦它（防守卫过度外溢）
+shape_env "$WORK/./wr"
+rc=$(PATH="$BIN9:$PATH" ENV_FILE="$WORK/.env.shape" bash "$CERTBOT_SH" --status >/dev/null 2>&1; echo $?)
+assert_exit "坏形状 webroot 下 --status 仍可运行（形状守卫只作用于 --issue）" 0 "$rc"
+# 修复前的旁路入口同样没有这些形状校验 → render 侧同步断言（两侧同源，防漂移）
+shape_env "$WORK/./wr"
+rc=$(rshow "$WORK/.env.shape")
+assert_exit "render 同样拒绝 . 段 webroot（root 与 -w 同一形状口径）" 1 "$rc"
+assert_msg "render 消息点名" "$WORK/err.txt" "点段"
+# 同源守卫：两脚本的 SHAPE-CHECK 块必须逐字节一致（root 与 -w 走同一个校验+归一化，
+# 否则「render root == certbot -w」只是默认值巧合）
+awk '/# BEGIN SHAPE-CHECK v4/,/# END SHAPE-CHECK v4/' "$CERTBOT_SH" > "$WORK/shape-certbot.txt"
+awk '/# BEGIN SHAPE-CHECK v4/,/# END SHAPE-CHECK v4/' "$RENDER" > "$WORK/shape-render.txt"
+if [ -s "$WORK/shape-certbot.txt" ] && [ -s "$WORK/shape-render.txt" ] && diff -q "$WORK/shape-certbot.txt" "$WORK/shape-render.txt" >/dev/null; then
+  ok "形状校验块两脚本逐字节同源（BEGIN/END SHAPE-CHECK v4）"
+else
+  bad "形状校验块缺失或漂移" "certbot=$(wc -l <"$WORK/shape-certbot.txt") render=$(wc -l <"$WORK/shape-render.txt") 行"
+fi
+
+if [ "$POSIXMODE" = 1 ]; then
+  # A) 祖先不可穿越：webroot 自身 755 也救不了 700 的父目录（旧版不看祖先 → 红）
+  T13B="$WORK/t13b"; mkdir -p "$T13B/sealed"; chmod 700 "$T13B/sealed"
+  shape_env "$T13B/sealed/www/certbot"
+  : > "$STUB_LOG"
+  rc=$(run_issue "$WORK/.env.shape")
+  assert_exit "祖先 700（webroot 755）→ 拒绝" 1 "$rc"
+  assert_msg "拒绝消息点名坏祖先路径" "$WORK/err.txt" "$T13B/sealed"
+  [ ! -e "$T13B/sealed/www" ] && ok "拒绝发生在任何创建之前（零副作用）" || bad "拒绝前有副作用" "sealed/www 已存在"
+  bm=$(stat -c '%a' "$T13B/sealed")
+  [ "$bm" = 700 ] && ok "被拒后祖先权限保持 700（未被自动放开）" || bad "祖先被改权限" "mode=$bm"
+  grep -E "^CHMOD [0-9]+ $T13B/sealed( |$)" "$STUB_LOG" >/dev/null && bad "不得对祖先目录 chmod" || ok "无祖先 chmod 调用"
+  # B) 符号链接链成员 → 显式拒绝（检查路径与实际访问路径可能不一致，不放行）
+  T13C="$WORK/t13c"; mkdir -p "$T13C/real"
+  if ln -s "$T13C/real" "$T13C/link" 2>/dev/null && [ -L "$T13C/link" ]; then
+    shape_env "$T13C/link"
+    rc=$(run_issue "$WORK/.env.shape")
+    assert_exit "webroot 本身是符号链接 → 显式拒绝" 1 "$rc"
+    assert_msg "消息点名符号链接" "$WORK/err.txt" "符号链接"
+    mkdir -p "$T13C/inner"; ln -s "$T13C/real" "$T13C/inner/lk" 2>/dev/null
+    shape_env "$T13C/inner/lk"
+    rc=$(run_issue "$WORK/.env.shape")
+    assert_exit "链中符号链接组件 → 显式拒绝" 1 "$rc"
+    [ ! -e "$T13C/inner/lk/.well-known" ] && ok "符号链接拒绝无副作用（未跟随建目录）" || bad "跟随了符号链接"
+  else
+    echo "  SKIP: 本文件系统无法创建符号链接（WSL/Linux 全量断言）"
+  fi
+  # C) umask 077 多级新建：中间层必须逐层建 + 755（旧版 mkdir -p 让中间层继承 700 → 红）
+  T13D="$WORK/t13d"; mkdir -p "$T13D"
+  shape_env "$T13D/a/b/certbot"
+  : > "$STUB_LOG"
+  rc=$( (umask 077; PATH="$BIN9:$PATH" ENV_FILE="$WORK/.env.shape" bash "$CERTBOT_SH" --issue >/dev/null 2>"$WORK/err.txt"); echo $?)
+  assert_exit "umask 077 下新建多级 webroot → 成功" 0 "$rc"
+  dpass=1
+  for d in "$T13D/a" "$T13D/a/b" "$T13D/a/b/certbot" "$T13D/a/b/certbot/.well-known" "$T13D/a/b/certbot/.well-known/acme-challenge"; do
+    m=$(stat -c '%a' "$d" 2>/dev/null)
+    case "${m: -1}" in 5|7) :;; *) dpass=0; bad "新建链权限不足" "$d mode=$m";; esac
+  done
+  [ "$dpass" = 1 ] && ok "umask 077 下全链 5 级目录均可穿越（含两级中间层）"
+  viol=$(grep -E '^CHMOD [0-9]+ ' "$STUB_LOG" | sed 's/^CHMOD [0-9]* //' | grep -v "^$T13D/" | head -1)
+  [ -z "$viol" ] && ok "chmod 目标全部在 webroot 链内" || bad "chmod 越界" "$viol"
+  # D) 默认 /var/www/certbot 仍正常（仅 root + 本机不存在该路径时验证，测后精确回收；
+  #    非 root 建不了 /var/www 属环境限制，不算产品失败——生产语境 setup-certbot 本来就要 sudo）
+  if [ "$(id -u)" = 0 ] && [ ! -e /var/www/certbot ]; then
+    made_www=0; [ -d /var/www ] || made_www=1
+    : > "$STUB_LOG"
+    rc=$( (umask 077; PATH="$BIN9:$PATH" ENV_FILE="$WORK/.env.bootstrap" bash "$CERTBOT_SH" --issue >/dev/null 2>"$WORK/err.txt"); echo $?)
+    assert_exit "默认 /var/www/certbot（无 CERTBOT_WEBROOT）→ 成功" 0 "$rc"
+    m1=$(stat -c '%a' /var/www 2>/dev/null); m2=$(stat -c '%a' /var/www/certbot 2>/dev/null)
+    case "${m1: -1}${m2: -1}" in
+      55|57|75|77) ok "默认链新建后全部可穿越 (www=$m1 certbot=$m2)" ;;
+      *) bad "默认链权限不足" "www=$m1 certbot=$m2" ;;
+    esac
+    rm -rf /var/www/certbot
+    [ "$made_www" = 1 ] && rmdir /var/www 2>/dev/null
+    [ ! -e /var/www/certbot ] && ok "默认路径用例自建的目录已精确回收" || bad "默认路径清理失败"
+  else
+    echo "  SKIP: /var/www/certbot 已存在（不触碰非本测试创建的证书目录）"
+  fi
+else
+  echo "  SKIP: T13 祖先链/符号链接/umask/默认路径断言需 POSIX 权限位（WSL/Linux 全量跑）"
+fi
+
+echo "=== T14 第四轮：e2e 严格 HTTP 断言矩阵（行为级，修复前全红） ==="
+e2e_run() { # e2e_run <mode> → echo rc；输出落 $WORK/e2e.<mode>.out
+  PATH="$BIN12:$PATH" PUB_IP=192.0.2.77 STUB_E2E_MODE="$1" bash "$E2E" >"$WORK/e2e.$1.out" 2>&1; echo $?
+}
+before14=$(find "$TMPDIR" -maxdepth 1 -name 'ghp-e2e.*' 2>/dev/null | wc -l)
+for mode in home404 home500 homeempty resid sub404 asset502 not404 redir200 badloc noloc; do
+  rc=$(e2e_run "$mode")
+  [ "$rc" != 0 ] && ok "异常 $mode → 非 0 退出" || bad "异常 $mode 仍 exit 0" "旧版只看 curl 退出码、忽略 HTTP 状态"
+done
+rc=$(e2e_run good)
+assert_exit "全好路径 exit 0" 0 "$rc"
+assert_has "全好路径残留断言 0" "$WORK/e2e.good.out" "PASS: 首页正文 takomitkm.github.io 残留数 (0)"
+assert_has "全好路径播报 301" "$WORK/e2e.good.out" "PASS: /about 重定向状态 (301)"
+after14=$(find "$TMPDIR" -maxdepth 1 -name 'ghp-e2e.*' 2>/dev/null | wc -l)
+[ "$before14" = "$after14" ] && ok "T14 全部 12 个 mode 无临时残留" || bad "T14 临时残留" "新增 $((after14-before14))"
 
 echo ""
 echo "===== REGRESSION RESULT: PASS=$PASS FAIL=$FAIL ====="

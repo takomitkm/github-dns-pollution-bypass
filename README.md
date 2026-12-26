@@ -77,7 +77,7 @@ GitHub Pages (<UPSTREAM_HOST>)
 | `USE_CERTBOT` | `off` | `on` = 用 Certbot + Let's Encrypt（需 `DOMAIN`；`CLIENT_HTTPS_MODE=off` 为首次签发 bootstrap，见下） |
 | `CERTBOT_EMAIL` | 空 | Certbot 账户邮箱（可选） |
 | `CERTBOT_LIVE_DIR` | `/etc/letsencrypt/live` | Certbot 证书目录（推导 `<dir>/<DOMAIN>/fullchain.pem`） |
-| `CERTBOT_WEBROOT` | `/var/www/certbot` | HTTP-01 webroot。**单一配置源**：`render-config` 的 acme location `root` 与 `setup-certbot` 的 `certbot -w` 都读这一项，两侧不可能不一致。必须绝对路径、无空白 |
+| `CERTBOT_WEBROOT` | `/var/www/certbot` | HTTP-01 webroot。**单一配置源**：`render-config` 的 acme location `root` 与 `setup-certbot` 的 `certbot -w` 都读这一项，两侧不可能不一致。必须绝对路径、无空白/引号/重复斜杠/`.`/`..` 段，且从 `/` 起整条链可穿越（含符号链接组件显式拒绝） |
 
 **变量联动约束**：
 - `UPSTREAM_IP_MODE=auto` 时不使用 `UPSTREAM_IP`（由 `/meta` 发现）；
@@ -341,14 +341,23 @@ sudo bash setup-certbot.sh --status
 - `--keep-until-expiring`：已有有效证书不会被重复签发/覆盖。
 - **续期失败不破坏现有 HTTPS**：certbot 续期失败会保留旧证书文件，nginx 继续用旧证书服务。
 
-**webroot 与权限（第三轮修复）**：
+**webroot 与权限（第三轮禁递归 chmod，第四轮补祖先链）**：
 - webroot 由 `.env` 的 `CERTBOT_WEBROOT` 配置（默认 `/var/www/certbot`）。`render-config`
   写进 nginx 的 `root` 与 `setup-certbot` 传给 certbot 的 `-w` 是**同一个值**，
   自定义时也不会出现「写入目录 ≠ 提供目录」导致 HTTP-01 静默 404。
-- `setup-certbot.sh --issue` **绝不 `chmod -R`**：只补建缺失的 `<webroot>/.well-known/acme-challenge`
-  链目录、且只对本脚本新建的目录设 755。webroot 内你已有的文件/目录权限一律不动；
-  若链上已有目录不允许 nginx worker 读取（others 无 r-x），脚本拒绝并提示人工处理，
-  不会擅自放开你的目录权限。
+- `setup-certbot.sh --issue` **绝不 `chmod -R`**，从 `/` 起逐级校验整条链到
+  `<webroot>/.well-known/acme-challenge`：
+  - 已存在目录**只校验不自动改权限**——nginx worker 只需 others 穿越位（`x`），
+    711 链合法；不满足则拒绝，准确点名坏目录并提示 `chmod a+x <目录>`。
+    这覆盖「webroot 755 但父目录 700（如 `/root/certbot`）」这类静默 404。
+  - 新建目录**逐层 `mkdir` + `chmod 755`**，不用 `mkdir -p`，因此 `umask 077` 下
+    中间层也不会建成 700。webroot 内用户已有文件/目录权限零触碰。
+  - 路径形状与内核解析不一致的形状**显式拒绝**（不静默放行）：根目录 `/`、重复斜杠
+    `//`、`.` / `..` 段、空白、单引号、以及**链上任何符号链接组件**（符号链接可把
+    祖先指向不可穿越目录，检查路径 ≠ 访问路径）。单个结尾斜杠语义明确，归一化接受。
+  - 形状校验/归一化块（`BEGIN/END SHAPE-CHECK v4`）在 `render-config.sh` 与
+    `setup-certbot.sh` 中**逐字节同源**，回归断言 diff 该块，防 root 与 -w 漂移。
+  - 形状守卫只作用于 `--issue`；只读的 `--status` 与安装动作 `--install` 不受影响。
 
 ---
 
@@ -535,6 +544,23 @@ revert-check：audit 套件对修复前 HEAD 跑出 19 条**断言红**；突变
 
 验证（本轮）：`bash -n` 全部脚本 OK；audit **73/73**；regression **116/116**（旧 73 条保持绿 + 新增 43 条；Git Bash 下 2 条 POSIX 权限位断言按 `OSTYPE` 显式 SKIP、Linux 原生文件系统下全量执行，WSL Ubuntu 为 **122/122**）；nginx-t **24/24**（podman 真 nginx 1.30.9：原 7 形状 + 新增 certbot 自定义 webroot 形状，root 联动断言）。默认 static/off 与 bootstrap 产物对 `de180b91` **逐字节一致**（diff 为空）；`proxy_ssl_verify on` 全形状保持；无新第三方依赖（只增 `.env` 键与文档）。修复后的 `test-github-pages-proxy.sh` 对**线上 139.9.101.203 实跑**通过（首页 200/残留 0/二级页与资源全 200/404/301 Location 改写正确/exit 0/无临时残留）。**先红证据**：新用例对修复前三脚本运行，**24 条断言红**（T9 递归 chmod/默认值/绝对路径，T10 root≠-w，T11 全部单配形状放行，T12 固定名/mktemp/trap/失败读取/退出码），修复后全绿。
 
+### 第四轮针对性修复（任务书 2026-12-26，基线 2c0dad2）
+
+只处理两个已确认问题，不做无关重构：
+
+| 问题 | 修复 | 验证 |
+|---|---|---|
+| **P2** `ensure_challenge_dir` 只看 webroot 及其下两级，漏掉 `/` 到 webroot 的祖先链——`webroot 755` + 父目录 `700`（如 `/root/certbot`）时 nginx worker 静默 404；`mkdir -p` + 只 chmod 最后一级在 `umask 077` 下留下 700 中间层 | `setup-certbot.sh` 从 `/` 起逐级走完整链到 `.well-known/acme-challenge`：已有目录**只校验 others 穿越位 `x`**（不要求 `r`，711 链合法）、绝不自动改权限；新建目录逐层 `mkdir` + `chmod 755`（不用 `mkdir -p`）。拒绝发生在任何创建之前，点名坏目录并提示 `chmod a+x`。符号链接组件 / `//` / `.` / `..` / `/` / 空白 / 单引号**显式拒绝**；结尾单斜杠归一化接受（避免假阳性守卫）。`BEGIN/END SHAPE-CHECK v4` 块在 `render-config.sh` 与 `setup-certbot.sh` 逐字节同源 | 回归 T13：正常链、祖先 700（保持 700 且零创建）、symlink 链（显式拒绝+不跟随）、`umask 077` 多级新建（5 级全穿越）、默认 `/var/www/certbot`（root 下）、6 种坏形状拒绝 ×2 脚本、结尾斜杠归一化接受、`--status` 不受形状守卫影响、形状块逐字节 diff |
+| **P2** `test-github-pages-proxy.sh` 用 curl 默认不因 404/500 返回非零，HTTP 错误被误报为「全部请求成功」 | 改为严格断言：首页/4 个二级页面/3 个资源必须 **200** + 首页非空 + `takomitkm.github.io` 残留 **0**；`/nope-404` 必须 **404**；`/about` 必须 **301** 且 `Location` 以 `http://$PUB_IP` 开头、不含上游域名。任一断言失败计数 +1，仅全过 exit 0；保留 `mktemp` + `trap` + `PUB_IP` 覆盖 | 回归 T14：curl stub 逐项注入 10 种异常（`home404`/`home500`/`homeempty`/`resid`/`sub404`/`asset502`/`not404`/`redir200`/`badloc`/`noloc`）全部非 0；好路径 exit 0 且无临时残留；T12 仍验失败不读旧结果 |
+
+验证（第四轮）：`bash -n` 全部脚本 OK；regression 基线 116 条保持绿 +
+新增 T13/T14 与 T12 契约收紧共 **+54 条**（Git Bash **149/149**，其中 2+2 条 POSIX 权限位断言按 `OSTYPE` 显式 SKIP；WSL Ubuntu uid1000 **167/167**、podman VM root **170/170** 零 SKIP，含默认 `/var/www/certbot` 与 symlink/umask 断言）；
+audit **73/73**；nginx-t **24/24**（真 nginx 1.30.9，8 形状无 `proxy_ssl_verify off`）；
+默认 static/off 与 bootstrap 产物对 `2c0dad2` **逐字节一致**；无新第三方依赖。
+**先红证据**：新测试对 `2c0dad2` 三脚本运行，**38 条断言红**（祖先 700 放行且先创建
+后拒绝、symlink 被跟随、umask 077 中间层 700、默认 `/var/www` 700、6 种形状放行、
+10 种 HTTP 异常全部 exit 0），修复后全绿。
+
 ---
 
 ## 文件
@@ -544,11 +570,11 @@ revert-check：audit 套件对修复前 HEAD 跑出 19 条**断言红**；突变
 | [`.env.example`](.env.example) | **完整配置示例**（所有变量 + 默认值/说明） |
 | [`render-config.sh`](render-config.sh) | 配置生成器：读 `.env` → 校验 → 生成 → 备份 → `nginx -t` → 回滚保护 → reload |
 | [`github-pages-update-ips.sh`](github-pages-update-ips.sh) | 上游 IP 自动发现 + 验证 + 更新（`--check` / `--apply` / `--validate-ip` / `--current` / `--validate-once`） |
-| [`setup-certbot.sh`](setup-certbot.sh) | 可选 Certbot 集成（`--install` / `--issue` / `--status`；自备证书/半配置拒绝；webroot 走 `CERTBOT_WEBROOT`，无递归 chmod） |
+| [`setup-certbot.sh`](setup-certbot.sh) | 可选 Certbot 集成（`--install` / `--issue` / `--status`；自备证书/半配置拒绝；webroot 走 `CERTBOT_WEBROOT`，无递归 chmod、全祖先链可穿越校验、歧义路径显式拒绝） |
 | [`github-pages-proxy.conf`](github-pages-proxy.conf) | 本次部署实例（static/off，已填好变量） |
 | [`github-pages-proxy.conf.template`](github-pages-proxy.conf.template) | 旧的手动模板（占位符，仅基础变量） |
 | [`deploy-github-pages-proxy.sh`](deploy-github-pages-proxy.sh) | 初始部署脚本（v1，static/off） |
-| [`test-github-pages-proxy.sh`](test-github-pages-proxy.sh) | 从本机验证脚本 |
+| [`test-github-pages-proxy.sh`](test-github-pages-proxy.sh) | 从本机验证脚本（`mktemp`+`trap`；严格 HTTP 200/404/301 + Location/正文残留断言，全过才 exit 0） |
 | [`tests/mock-upstream-test.sh`](tests/mock-upstream-test.sh) | 用本地 mock 上游验证 sub_filter 各 MIME + 3xx `proxy_redirect`（服务器上跑） |
 | [`tests/regression-test.sh`](tests/regression-test.sh) | 2026-12-26 修复的离线回归测试（桩 curl/certbot/nginx/systemctl；Git Bash 与 Linux bash 均可跑） |
 | [`tests/audit-test.sh`](tests/audit-test.sh) | 全仓审计第二轮的缺口测试（.env 解析边角、校验矩阵、守卫、--write 失败路径、静态产物一致性；离线） |

@@ -35,6 +35,36 @@ D_CERTBOT_WEBROOT=/var/www/certbot
 CONF_PATH="${CONF_PATH:-/etc/nginx/conf.d/github-pages-proxy.conf}"
 ENV_FILE="${ENV_FILE:-.env}"
 
+# BEGIN SHAPE-CHECK v4
+# ghp_check_webroot — 校验并归一化 CERTBOT_WEBROOT（render-config.sh 与 setup-certbot.sh
+# 共用；两份必须逐字节一致，回归断言 diff 该块）。
+#   通过：stdout 输出归一化值（剥重复尾部斜杠），返回 0
+#   失败：错误消息到 stderr，返回 1。拒绝的形状 = 校验路径与内核解析路径可能不一致、
+#   或语义不唯一的形状：空白（nginx root 指令不带引号会被拆开）、根目录本身、
+#   重复斜杠、`.`/`..` 点段（`..` 在创建过程中会穿过本脚本刚建的目录指到外部）、
+#   非绝对路径。单个结尾斜杠语义明确 → 归一化而非拒绝（拒绝它是假阳性）。
+#   符号链接不在这里判（需要逐组件走链），由调用方处理。
+ghp_check_webroot() {
+  local w="$1"
+  case "$w" in
+    *[[:space:]]*) echo "CERTBOT_WEBROOT 不能含空白（进 nginx root 指令；got '$w'）" >&2; return 1;;
+    *"'"*) echo "CERTBOT_WEBROOT 不能含单引号（会破坏生成的 nginx 配置）" >&2; return 1;;
+    /) echo "CERTBOT_WEBROOT 不能是根目录 /（challenge 必须放专用目录）" >&2; return 1;;
+    *//*) echo "CERTBOT_WEBROOT 含重复斜杠（形状歧义；请写干净的绝对路径；got '$w'）" >&2; return 1;;
+    */.) echo "CERTBOT_WEBROOT 含 . / .. 点段（请写规范化后的绝对路径；got '$w'）" >&2; return 1;;
+    */..) echo "CERTBOT_WEBROOT 含 . / .. 点段（请写规范化后的绝对路径；got '$w'）" >&2; return 1;;
+    */./*) echo "CERTBOT_WEBROOT 含 . / .. 点段（请写规范化后的绝对路径；got '$w'）" >&2; return 1;;
+    */../*) echo "CERTBOT_WEBROOT 含 . / .. 点段（请写规范化后的绝对路径；got '$w'）" >&2; return 1;;
+    /*) : ;;
+    *) echo "CERTBOT_WEBROOT 必须是绝对路径（进 nginx root 指令；got '$w'）" >&2; return 1;;
+  esac
+  local prev=""
+  while [ "$w" != "$prev" ]; do prev="$w"; w="${w%/}"; done
+  [ -n "$w" ] || { echo "CERTBOT_WEBROOT 归一化后为空（got '$1'）" >&2; return 1; }
+  printf '%s\n' "$w"
+}
+# END SHAPE-CHECK v4
+
 # ── 读 .env（存在才加载；不存在用默认）──
 if [ -f "$ENV_FILE" ]; then
   # 逐行解析 KEY=VALUE，忽略注释/空行
@@ -171,11 +201,12 @@ if [ "$USE_CERTBOT" = on ]; then
   [ -n "$DOMAIN" ] || fail "USE_CERTBOT=on 需要 DOMAIN"
   # CERTBOT_WEBROOT 是 acme location 的 root 值，同时被 setup-certbot.sh 读作
   # certbot -w 参数（单一配置源，保证「Certbot 写入目录 == Nginx 提供目录」）。
-  # 它进 nginx root 指令（不加引号），必须绝对路径、无空白、无单引号。
-  case "$CERTBOT_WEBROOT" in
-    /*) ;;
-    *) fail "CERTBOT_WEBROOT 必须是绝对路径（nginx root 指令；got '$CERTBOT_WEBROOT'）";;
-  esac
+  # 形状校验/归一化与 setup-certbot 走同一个块（BEGIN SHAPE-CHECK v4，逐字节同源）。
+  if norm_wr=$(ghp_check_webroot "$CERTBOT_WEBROOT"); then
+    CERTBOT_WEBROOT="$norm_wr"
+  else
+    fail "CERTBOT_WEBROOT 形状不合法（见上方说明）"
+  fi
 fi
 
 # ── 改写目标推导（联动）──
